@@ -1,0 +1,19 @@
+[package]
+name = "jano"
+version = "1.2.1"
+edition = "2021"
+description = "Cambia de cuenta local de Epic Games, Steam y Minecraft en Linux"
+license = "MIT"
+repository = "https://github.com/pilahito/Jano"
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+eframe = "=0.29.1"
+serde_json = "1"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+ureq = { version = "2.12", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+strip = true

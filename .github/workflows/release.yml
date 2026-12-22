@@ -1,0 +1,30 @@
+name: Release
+
+# Al subir una etiqueta vX.Y.Z se compila Jano y se publica el binario con su SHA-256,
+# que es lo que usa el actualizador de la app.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencias de Linux
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Pruebas
+        run: cargo test --locked
+      - name: Compilar
+        run: cargo build --release --locked
+      - name: Preparar archivos
+        run: |
+          cp target/release/jano jano-linux-x86_64
+          sha256sum jano-linux-x86_64 | cut -d' ' -f1 > jano-linux-x86_64.sha256
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" jano-linux-x86_64 jano-linux-x86_64.sha256 --title "Jano $GITHUB_REF_NAME" --generate-notes
