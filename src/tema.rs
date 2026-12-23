@@ -96,6 +96,9 @@ fn construir(fondo: Color32, panel: Color32, texto: Color32, acento: Color32, bo
 }
 
 fn home() -> PathBuf {
+    #[cfg(windows)]
+    return PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Temp".into()));
+    #[cfg(not(windows))]
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 

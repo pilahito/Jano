@@ -6,6 +6,9 @@ use std::process::Command;
 
 pub const REPO: &str = "pilahito/Jano";
 pub const ACTUAL: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
+const BINARIO: &str = "jano-windows-x86_64.exe";
+#[cfg(not(windows))]
 const BINARIO: &str = "jano-linux-x86_64";
 
 #[derive(Clone, Debug)]
@@ -155,7 +158,7 @@ pub fn buscar() -> Result<Option<Version>, String> {
 pub fn instalar(v: &Version) -> Result<String, String> {
     let (Some(bin), Some(suma)) = (&v.binario, &v.suma) else {
         return Err(t(
-            "Esta versión no trae binario para Linux; ábrela en GitHub.",
+            "Esta versión no trae binario para tu sistema; ábrela en GitHub.",
         ));
     };
     if !url_https_valida(bin) || !url_https_valida(suma) {
@@ -186,12 +189,30 @@ pub fn instalar(v: &Version) -> Result<String, String> {
         ));
     }
     crate::ajustes::escribir_atomico(&nuevo, &datos)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&nuevo, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&nuevo, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
     let copia = exe.with_extension("anterior");
-    let _ = std::fs::copy(&exe, &copia);
-    std::fs::rename(&nuevo, &exe).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        // En Windows no se puede sobrescribir un .exe en ejecución, pero sí renombrarlo.
+        if copia.exists() {
+            let _ = std::fs::remove_file(&copia);
+        }
+        std::fs::rename(&exe, &copia).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&nuevo, &exe) {
+            let _ = std::fs::rename(&copia, &exe);
+            return Err(e.to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::copy(&exe, &copia);
+        std::fs::rename(&nuevo, &exe).map_err(|e| e.to_string())?;
+    }
     Ok(tf(
         "Versión {} instalada. Cierra y vuelve a abrir Jano.",
         &[&v.etiqueta],
@@ -200,9 +221,15 @@ pub fn instalar(v: &Version) -> Result<String, String> {
 
 /// Abre una URL HTTPS en el navegador (rechaza otros esquemas).
 pub fn abrir_url(url: &str) {
-    if url_https_valida(url) {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+    if !url_https_valida(url) {
+        return;
     }
+    #[cfg(windows)]
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(not(windows))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
 #[cfg(test)]

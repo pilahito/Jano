@@ -1,63 +1,53 @@
-<p align="center"><img src="assets/icono.png" width="96" alt=""></p>
+<p align="center"><img src="assets/icono.png" width="96" alt="Icono de Jano"></p>
 
 # Jano
 
-Cambia de cuenta local de **Epic Games**, **Steam** y **Minecraft** (Prism Launcher / MultiMC) en Linux, al estilo de TcNo Account Switcher.
-*Switch locally saved Epic Games, Steam and Minecraft accounts on Linux.*
+Cambia de cuenta local de **Epic Games**, **Steam** y **Minecraft** (Prism Launcher / MultiMC) en **Linux** y **Windows**, sin perder sesiones ni escribir tu contraseña en la app.
 
-## Novedades de 1.2.2
+*Switch locally saved Epic Games, Steam and Minecraft accounts on Linux and Windows.*
 
-- Detección y cierre seguro por `/proc` + `pidfd` extendidos también a **Steam** y **Minecraft** (sin `pgrep`/`pkill`).
-- Escrituras atómicas (`temporal + sync_all + rename`) en `ajustes.json`, `alias.json`, `registry.vdf`, `loginusers.vdf` y `accounts.json`, respetando `XDG_CONFIG_HOME` y añadiendo ruta opcional de MultiMC/Prism en Ajustes (además de `JANO_MINECRAFT_ACCOUNTS`).
-- Actualizador endurecido: URLs `https://` estrictas y verificación SHA-256 en Rust puro (sin `sha256sum`).
-- **Importador asistido de Kaspersky (`.txt`, experimental)**: detecta cuentas de Epic, Steam y Minecraft descartando las contraseñas en memoria para entrar mediante la ventana oficial de cada launcher.
-- Flujo de CI en GitHub Actions (`cargo clippy --all-targets -- -D warnings` y `cargo test --locked`).
-
-## Novedades de 1.2.1
-
-- Apertura y cambio de cuenta de Epic con comprobación del proceso y de su ventana cuando Hyprland permite detectarla. **Mostrar Epic** permite reintentar la apertura sin cambiar de cuenta.
-- Cierre dirigido de Epic o Fortnite con confirmación; intenta cerrar la ventana antes de un cierre forzado. El cierre forzado identifica los procesos mediante identificadores del kernel, no por coincidencias amplias de texto. Cerrar Epic no cierra Fortnite por accidente.
-- Si Fortnite sigue abierto, el cambio de cuenta solicita confirmación y no modifica las credenciales hasta que se haya cerrado; si hay otro juego de Epic abierto, no permite el cambio.
-- La etiqueta **Elegida en este PC** refleja la selección local. No verifica la presencia en línea, no controla el estado de los servidores de Epic ni cierra sesiones de otros dispositivos.
-- Detección de las rutas estándar de Prism Launcher / MultiMC. Si usas una instalación personalizada, define `JANO_MINECRAFT_ACCOUNTS=/ruta/accounts.json` al lanzar Jano.
+<p align="center"><img src="assets/captura.png" width="880" alt="Ventana principal de Jano"></p>
 
 ## Qué hace
 
-- **Epic Games**: guarda la sesión de cada cuenta cifrada en tu llavero (Secret Service / GNOME Keyring / KWallet) y la intercambia con el launcher cerrado.
-- **Steam**: usa las cuentas que Steam ya recuerda (`loginusers.vdf`) y marca cuál debe entrar sola. Jano no guarda nada de Steam.
-- **Minecraft**: cambia la marca local de cuenta activa de Prism Launcher o MultiMC, manteniendo el resto de la configuración.
-- **Iniciar sesión desde la app**: abre la ventana oficial de inicio de sesión y, en cuanto entras, la cuenta queda guardada. Tu contraseña nunca pasa por Jano.
-- **Iconos por cuenta**: inicial, avatar de Steam, Fortnite, Rocket League, una galería con los juegos y launchers que tengas instalados, o una imagen tuya.
-- **Colores del sistema**: sigue tu tema GTK 4 / libadwaita o el de end4 (Material You), en vivo. También modo oscuro y claro.
-- **Idiomas**: español, English, 中文 y हिन्दी.
-- **Actualizaciones**: avisa de versiones nuevas publicadas en GitHub e instala solo si pulsas «Instalar», tras comprobar su SHA-256.
+- **Epic Games (Linux)**: guarda la sesión de cada cuenta cifrada en el llavero del sistema (Secret Service / GNOME Keyring / KWallet) y la intercambia con el launcher cerrado. Comprueba que no haya juegos abiertos antes de cambiar.
+- **Steam (Linux y Windows)**: usa las cuentas que Steam ya recuerda (`loginusers.vdf`) y cambia la cuenta de entrada automática (`registry.vdf` en Linux, registro `HKCU` en Windows). Jano no guarda credenciales de Steam.
+- **Minecraft (Linux y Windows)**: mueve la marca local de cuenta activa en Prism Launcher o MultiMC (`accounts.json`) conservando el resto de la configuración. Permite elegir ruta personalizada en Ajustes o mediante `JANO_MINECRAFT_ACCOUNTS`.
+- **Importador asistido de Kaspersky y Bitwarden**: lee exportaciones de **Kaspersky Password Manager** (`.txt`) y **Bitwarden** (`.csv` / `.json` sin cifrar), detecta tus cuentas de Epic, Steam y Minecraft y descarta contraseñas, TOTP y notas en memoria para que inicies sesión (y 2FA) directamente en cada launcher oficial.
+- **Iniciar sesión desde la app**: abre la ventana oficial del launcher y guarda la cuenta en cuanto entras. Tu contraseña nunca pasa por Jano.
+- **Iconos y personalización**: inicial, avatar de Steam, Fortnite, Rocket League, galería local o imagen propia; temas oscuro, claro y colores del sistema en Linux; idiomas español, English, 中文 y हिन्दी.
+- **Actualizaciones verificadas**: avisa de nuevas versiones en [Releases](https://github.com/pilahito/Jano/releases) y solo instala si pulsas «Instalar», tras comprobar la suma SHA-256.
+
+> Las novedades y cambios de cada versión se publican en la pestaña **[Releases](https://github.com/pilahito/Jano/releases)** de GitHub.
 
 ## Requisitos
 
-- Linux con Wayland o X11.
-- `secret-tool` (paquete `libsecret`) para las cuentas de Epic.
-- Opcional: `7z` (icono de Fortnite), `rsvg-convert` (iconos SVG), `zenity` (elegir imagen), fuentes Noto CJK / Noto Devanagari (chino e hindi).
-- El launcher de Epic debe poder abrirse con el comando `EpicGamesLauncher`.
+### Linux
+- Wayland o X11.
+- `secret-tool` (paquete `libsecret`) para las cuentas de Epic Games.
+- Opcional: `7z` (icono de Fortnite), `rsvg-convert` (iconos SVG), `zenity` (selector de archivos), fuentes Noto CJK / Noto Devanagari.
+- El launcher de Epic debe poder lanzarse con `EpicGamesLauncher`.
 
-## Compilar
+### Windows
+- Binario `jano-windows-x86_64.exe` disponible en [Releases](https://github.com/pilahito/Jano/releases).
+- Steam y Minecraft (Prism Launcher / MultiMC) están soportados de forma nativa.
+- El cambio de sesión de Epic Games en Windows aún no está implementado; la importación asistida sí funciona.
+
+## Descargar o compilar
+
+Puedes descargar el binario para Linux o Windows desde **[Releases](https://github.com/pilahito/Jano/releases)**, o compilar desde fuente:
 
 ```sh
 cargo build --release
 ./target/release/jano
 ```
 
-Terminal: `jano lista` (cuentas de Epic) y `jano cambiar NOMBRE`.
+Desde terminal (Linux): `jano lista` (cuentas de Epic) y `jano cambiar NOMBRE`.
 
 ## Privacidad
 
-Jano no envía credenciales a servidores propios. La comprobación de versiones usa la API pública de GitHub y se puede desactivar en Ajustes. Las sesiones de Epic se guardan en el llavero local; las credenciales de Minecraft y Steam no se incluyen en la distribución.
-
-## Limitaciones
-
-- Ubisoft Connect, Battle.net y EA app todavía no tienen cambio de cuenta.
-- La apertura y el cierre de ventana usan Hyprland cuando está disponible; no se ha verificado físicamente en todos los entornos Linux ni se comprueba presencia remota de Epic.
-- El hindi se ve con la fuente del sistema, pero egui no hace *shaping* complejo: algunas ligaduras del devanagari pueden verse separadas.
+Jano no envía credenciales a ningún servidor propio. La comprobación de versiones usa la API pública de GitHub y puede desactivarse en Ajustes. Al importar desde Kaspersky o Bitwarden, las contraseñas, códigos 2FA/TOTP y notas se descartan en el acto y nunca se escriben en disco.
 
 ## Licencia
 
-MIT. Epic Games, Fortnite, Rocket League y Steam son marcas de sus dueños; Jano no está afiliado a ellos.
+MIT. Epic Games, Fortnite, Rocket League, Steam, Minecraft, Kaspersky y Bitwarden son marcas de sus respectivos dueños; Jano no está afiliado a ellos.

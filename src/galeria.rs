@@ -12,6 +12,9 @@ pub struct Candidato {
 }
 
 fn home() -> PathBuf {
+    #[cfg(windows)]
+    return PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Temp".into()));
+    #[cfg(not(windows))]
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 

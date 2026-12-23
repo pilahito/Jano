@@ -1,7 +1,9 @@
-//! Llavero del sistema (secret service) a través de `secret-tool`.
+//! Llavero del sistema (secret service en Linux a través de `secret-tool`).
 //! Las sesiones de Epic se guardan cifradas en el propio llavero, nunca en archivos.
 //! Los secretos pasan por la entrada estándar de secret-tool y nunca se imprimen.
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 /// Entrada que usa el Epic Games Launcher de Linux para guardar su sesión.
@@ -9,6 +11,7 @@ pub const EPIC: [(&str, &str); 2] = [("service", "com.epicgames.eglv2.prod"), ("
 /// Servicio donde este programa guarda una copia por cuenta.
 pub const MIO: &str = "titan-epic-cuentas";
 
+#[cfg(unix)]
 pub fn leer(atributos: &[(&str, &str)]) -> Option<String> {
     let mut c = Command::new("secret-tool");
     c.arg("lookup");
@@ -20,6 +23,12 @@ pub fn leer(atributos: &[(&str, &str)]) -> Option<String> {
     (o.status.success() && !s.is_empty()).then_some(s)
 }
 
+#[cfg(not(unix))]
+pub fn leer(_atributos: &[(&str, &str)]) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 pub fn escribir(etiqueta: &str, atributos: &[(&str, &str)], secreto: &str) -> Result<(), String> {
     let mut c = Command::new("secret-tool");
     c.args(["store", &format!("--label={etiqueta}")]);
@@ -34,6 +43,12 @@ pub fn escribir(etiqueta: &str, atributos: &[(&str, &str)], secreto: &str) -> Re
     if o.status.success() { Ok(()) } else { Err(format!("El llavero no guardó la cuenta: {}", String::from_utf8_lossy(&o.stderr).trim())) }
 }
 
+#[cfg(not(unix))]
+pub fn escribir(_etiqueta: &str, _atributos: &[(&str, &str)], _secreto: &str) -> Result<(), String> {
+    Err("El cambio de sesión de Epic Games en Windows aún no está soportado; Steam, Minecraft y la importación sí funcionan.".into())
+}
+
+#[cfg(unix)]
 pub fn borrar(atributos: &[(&str, &str)]) -> Result<(), String> {
     let mut c = Command::new("secret-tool");
     c.arg("clear");
@@ -44,7 +59,13 @@ pub fn borrar(atributos: &[(&str, &str)]) -> Result<(), String> {
     if s.success() { Ok(()) } else { Err("No se pudo borrar la entrada del llavero".into()) }
 }
 
+#[cfg(not(unix))]
+pub fn borrar(_atributos: &[(&str, &str)]) -> Result<(), String> {
+    Err("El cambio de sesión de Epic Games en Windows aún no está soportado.".into())
+}
+
 /// Nombres de las cuentas guardadas (lee solo los atributos de `secret-tool search`).
+#[cfg(unix)]
 pub fn guardadas() -> Vec<String> {
     // secret-tool escribe la etiqueta y el secreto por stdout, pero los atributos por stderr:
     // hay que leer las dos salidas (el secreto se ignora en nombres_de).
@@ -53,6 +74,11 @@ pub fn guardadas() -> Vec<String> {
         .map(|o| format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
         .unwrap_or_default();
     nombres_de(&texto)
+}
+
+#[cfg(not(unix))]
+pub fn guardadas() -> Vec<String> {
+    Vec::new()
 }
 
 /// Extrae los `attribute.username` de la salida de `secret-tool search` (ignora la línea del secreto).

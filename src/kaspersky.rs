@@ -1,8 +1,9 @@
-//! Importador asistido de exportaciones `.txt` de Kaspersky Password Manager.
+//! Importador asistido de exportaciones de Kaspersky Password Manager (`.txt`)
+//! y Bitwarden (`.csv` / `.json` sin cifrar).
 //!
-//! Seguridad: lee el archivo en memoria, descarta las contraseñas en el acto y guarda
-//! únicamente `(plataforma, nombre, usuario)` en `~/.config/jano/pendientes.json` para
-//! ayudar a entrar una por una mediante la ventana oficial de cada launcher.
+//! Seguridad: lee el archivo en memoria, descarta contraseñas, TOTP y notas en el acto,
+//! y guarda únicamente `(plataforma, nombre, usuario)` en `pendientes.json` para ayudar a
+//! entrar una por una mediante la ventana oficial de cada launcher.
 
 use std::collections::HashSet;
 use std::fs;
@@ -254,7 +255,181 @@ pub fn parsear_txt(contenido: &str) -> Vec<CuentaDetectada> {
     salida
 }
 
-/// Lee un archivo `.txt` regular (rechaza symlinks y archivos mayores de 10 MiB) y lo parsea.
+fn ordenar_y_deduplicar(mut salida: Vec<CuentaDetectada>) -> Vec<CuentaDetectada> {
+    let mut vistos = HashSet::new();
+    salida.retain(|c| {
+        vistos.insert((
+            c.plataforma.codigo().to_ascii_lowercase(),
+            c.usuario.to_ascii_lowercase(),
+        ))
+    });
+    salida.sort_by_key(|c| match c.plataforma {
+        PlataformaDetectada::Epic => 0,
+        PlataformaDetectada::Steam => 1,
+        PlataformaDetectada::Minecraft => 2,
+        PlataformaDetectada::Otra(_) => 3,
+    });
+    salida
+}
+
+/// Parsea una exportación JSON sin cifrar de Bitwarden descartando `password`, `totp` y `notes`.
+pub fn parsear_bitwarden_json(contenido: &str) -> Result<Vec<CuentaDetectada>, String> {
+    let v: serde_json::Value = serde_json::from_str(contenido)
+        .map_err(|_| "El archivo JSON no tiene formato válido de Bitwarden.".to_string())?;
+    if v.get("encrypted").and_then(|x| x.as_bool()) == Some(true) {
+        return Err(
+            "El archivo de Bitwarden está cifrado. Exporta un JSON sin cifrar o un CSV y bórralo al terminar."
+                .into(),
+        );
+    }
+    let items = v
+        .get("items")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "El JSON no contiene el campo 'items' de Bitwarden.".to_string())?;
+    let mut salida = Vec::new();
+    for item in items {
+        // Tipo 1 = login en el esquema de exportación de Bitwarden.
+        if item.get("type").and_then(|x| x.as_i64()) != Some(1) {
+            continue;
+        }
+        let login = match item.get("login") {
+            Some(l) => l,
+            None => continue,
+        };
+        let usuario = login
+            .get("username")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if usuario.is_empty() {
+            continue;
+        }
+        let nombre = item
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let url = login
+            .get("uris")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.iter().find_map(|u| u.get("uri").and_then(|s| s.as_str())))
+            .unwrap_or("");
+        let plat = detectar_plataforma(&nombre, url);
+        salida.push(CuentaDetectada {
+            plataforma: plat,
+            nombre,
+            usuario,
+        });
+    }
+    Ok(ordenar_y_deduplicar(salida))
+}
+
+/// Parsea registros CSV (RFC 4180) soportando comas y saltos de línea dentro de comillas.
+fn parsear_filas_csv(contenido: &str) -> Vec<Vec<String>> {
+    let mut filas = Vec::new();
+    let mut fila = Vec::new();
+    let mut campo = String::new();
+    let mut en_comillas = false;
+    let mut chars = contenido.strip_prefix('\u{feff}').unwrap_or(contenido).chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if en_comillas {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    campo.push('"');
+                } else {
+                    en_comillas = false;
+                }
+            } else {
+                campo.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => en_comillas = true,
+                ',' => {
+                    fila.push(std::mem::take(&mut campo));
+                }
+                '\n' => {
+                    fila.push(std::mem::take(&mut campo));
+                    if !(fila.len() == 1 && fila[0].trim().is_empty()) {
+                        filas.push(std::mem::take(&mut fila));
+                    } else {
+                        fila.clear();
+                    }
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    fila.push(std::mem::take(&mut campo));
+                    if !(fila.len() == 1 && fila[0].trim().is_empty()) {
+                        filas.push(std::mem::take(&mut fila));
+                    } else {
+                        fila.clear();
+                    }
+                }
+                _ => campo.push(ch),
+            }
+        }
+    }
+    if !campo.is_empty() || !fila.is_empty() {
+        fila.push(campo);
+        if !(fila.len() == 1 && fila[0].trim().is_empty()) {
+            filas.push(fila);
+        }
+    }
+    filas
+}
+
+/// Parsea una exportación CSV de Bitwarden descartando `login_password`, `login_totp`, `notes` y `fields`.
+pub fn parsear_bitwarden_csv(contenido: &str) -> Result<Vec<CuentaDetectada>, String> {
+    let filas = parsear_filas_csv(contenido);
+    let Some(cabecera) = filas.first() else {
+        return Err("El archivo CSV está vacío.".into());
+    };
+    let idx = |nombre: &str| {
+        cabecera
+            .iter()
+            .position(|c| c.trim().eq_ignore_ascii_case(nombre))
+    };
+    let i_tipo = idx("type");
+    let i_nombre = idx("name");
+    let i_uri = idx("login_uri");
+    let i_usr = idx("login_username");
+    if i_usr.is_none() || (i_nombre.is_none() && i_uri.is_none()) {
+        return Err("La cabecera CSV no corresponde a una exportación de Bitwarden.".into());
+    }
+    fn col(fila: &[String], i: Option<usize>) -> &str {
+        i.and_then(|k| fila.get(k)).map(|s| s.trim()).unwrap_or("")
+    }
+    let mut salida = Vec::new();
+    for fila in filas.iter().skip(1) {
+        if let Some(it) = i_tipo {
+            let t = fila.get(it).map(|s| s.trim()).unwrap_or("");
+            if !t.is_empty() && !t.eq_ignore_ascii_case("login") {
+                continue;
+            }
+        }
+        let usuario = col(fila, i_usr);
+        if usuario.is_empty() {
+            continue;
+        }
+        let nombre = col(fila, i_nombre);
+        let url = col(fila, i_uri);
+        let plat = detectar_plataforma(nombre, url);
+        salida.push(CuentaDetectada {
+            plataforma: plat,
+            nombre: nombre.to_string(),
+            usuario: usuario.to_string(),
+        });
+    }
+    Ok(ordenar_y_deduplicar(salida))
+}
+
+/// Lee un archivo regular (Kaspersky `.txt` o Bitwarden `.csv`/`.json`), rechaza symlinks y >10 MiB.
 pub fn leer_archivo(ruta: &Path) -> Result<Vec<CuentaDetectada>, String> {
     let meta =
         fs::symlink_metadata(ruta).map_err(|e| format!("No se pudo leer el archivo: {e}"))?;
@@ -266,10 +441,27 @@ pub fn leer_archivo(ruta: &Path) -> Result<Vec<CuentaDetectada>, String> {
     }
     let texto = fs::read_to_string(ruta)
         .map_err(|e| format!("No se pudo leer el texto del archivo: {e}"))?;
-    let lista = parsear_txt(&texto);
+    let ext = ruta
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let trimmed = texto.trim_start_matches('\u{feff}').trim_start();
+    let primera = trimmed.lines().next().unwrap_or("").to_ascii_lowercase();
+
+    let lista = if ext == "json" || trimmed.starts_with('{') {
+        parsear_bitwarden_json(&texto)?
+    } else if ext == "csv" || (primera.contains("login_username") && primera.contains("login_uri")) {
+        parsear_bitwarden_csv(&texto)?
+    } else {
+        parsear_txt(&texto)
+    };
     // `texto` se libera aquí al salir de ámbito; las contraseñas nunca salen de esta función.
     if lista.is_empty() {
-        return Err("No se encontraron cuentas con formato de Kaspersky Password Manager.".into());
+        return Err(
+            "No se encontraron cuentas con formato de Kaspersky (.txt) ni Bitwarden (.csv/.json)."
+                .into(),
+        );
     }
     Ok(lista)
 }
@@ -429,5 +621,63 @@ Contraseña: tampoco-guardar
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(leer_archivo(&link).is_err());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn parsea_bitwarden_json_y_descarta_secretos() {
+        let bw = r#"{
+            "encrypted": false,
+            "items": [
+                {
+                    "type": 1,
+                    "name": "Epic Principal",
+                    "notes": "NOTA_SECRETA",
+                    "login": {
+                        "username": "epic@example.com",
+                        "password": "BW_SECRET_PASSWORD_1",
+                        "totp": "JBSWY3DPEHPK3PXP",
+                        "uris": [{"uri": "https://www.epicgames.com/id/login"}]
+                    }
+                },
+                {
+                    "type": 2,
+                    "name": "Nota segura",
+                    "notes": "ignorar"
+                },
+                {
+                    "type": 1,
+                    "name": "Mi Steam",
+                    "login": {
+                        "username": "steam_user",
+                        "password": "BW_SECRET_PASSWORD_2",
+                        "uris": [{"uri": "https://store.steampowered.com"}]
+                    }
+                }
+            ]
+        }"#;
+        let r = parsear_bitwarden_json(bw).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].plataforma, PlataformaDetectada::Epic);
+        assert_eq!(r[0].usuario, "epic@example.com");
+        assert_eq!(r[1].plataforma, PlataformaDetectada::Steam);
+        assert_eq!(r[1].usuario, "steam_user");
+
+        let cifrado = r#"{"encrypted": true, "items": []}"#;
+        assert!(parsear_bitwarden_json(cifrado).is_err());
+    }
+
+    #[test]
+    fn parsea_bitwarden_csv_con_comillas_y_multilinea() {
+        let csv = "\u{feff}folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+Games,0,login,\"Epic, Main\",\"linea 1\nlinea 2\",,0,https://epicgames.com,david@example.com,BW_CSV_PASS,123456\n\
+Games,0,note,Secreta,algo,,0,,,,\n\
+Games,0,login,Minecraft,, ,0,https://login.live.com,mc@example.com,OTRA_PASS,654321\n";
+        let r = parsear_bitwarden_csv(csv).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].plataforma, PlataformaDetectada::Epic);
+        assert_eq!(r[0].nombre, "Epic, Main");
+        assert_eq!(r[0].usuario, "david@example.com");
+        assert_eq!(r[1].plataforma, PlataformaDetectada::Minecraft);
+        assert_eq!(r[1].usuario, "mc@example.com");
     }
 }

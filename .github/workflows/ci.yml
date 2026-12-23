@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  verificar:
+  linux:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -23,4 +23,20 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Ejecutar pruebas
+        run: cargo test --locked
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain de Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Comprobar Clippy (Windows)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Ejecutar pruebas (Windows)
         run: cargo test --locked

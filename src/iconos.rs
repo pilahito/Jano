@@ -20,6 +20,9 @@ fn fortnite_exe() -> Option<PathBuf> {
         let p = Path::new(&d).join(FORTNITE_REL);
         if p.exists() { return Some(p); }
     }
+    #[cfg(windows)]
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    #[cfg(not(windows))]
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut raices = vec![home.join("Games"), home.join("Games/Heroic"), home.join(".wine/drive_c/Program Files/Epic Games"),
         home.join("Juegos"), PathBuf::from("/opt/Epic Games")];
@@ -106,7 +109,26 @@ pub fn ruta_de(eleccion: &str) -> Option<PathBuf> {
     }
 }
 
-/// Selector de imagen del escritorio (zenity).
+/// Selector de imagen del escritorio (`zenity` en Linux, diálogo nativo en Windows).
+#[cfg(windows)]
+pub fn elegir_imagen() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = "Add-Type -AssemblyName System.Windows.Forms; \
+        $f = New-Object System.Windows.Forms.OpenFileDialog; \
+        $f.Title = 'Jano'; \
+        $f.Filter = 'Imagenes (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg'; \
+        if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }";
+    let o = Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !r.is_empty()).then_some(r)
+}
+
+#[cfg(not(windows))]
 pub fn elegir_imagen() -> Option<String> {
     let o = Command::new("zenity")
         .args(["--file-selection", "--title=Jano", "--file-filter=Imágenes | *.png *.jpg *.jpeg"])

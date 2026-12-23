@@ -2,6 +2,7 @@
 //! con el launcher cerrado. Si hay un juego de Epic abierto (p. ej. Fortnite), no toca nada.
 use crate::i18n::{t, tf};
 use crate::llavero::{self, EPIC, MIO};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -20,10 +21,13 @@ pub fn info(secreto: &str) -> Info {
     let at = &v["access_token"];
     let ahora_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     // Si la fecha ya pasó, Epic la renueva al abrir la cuenta: no se muestra para no confundir.
+    #[cfg(unix)]
     let caduca = at["refresh_expires_at_ms"].as_i64().filter(|ms| *ms > ahora_ms).map(|ms| {
         let o = Command::new("date").args(["-d", &format!("@{}", ms / 1000), "+%d/%m %H:%M"]).output();
         o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
     });
+    #[cfg(not(unix))]
+    let caduca = at["refresh_expires_at_ms"].as_i64().filter(|ms| *ms > ahora_ms).map(|ms| format!("Unix {}", ms / 1000));
     Info { cuenta_id: at["account_id"].as_str().unwrap_or("").to_string(), caduca }
 }
 
@@ -63,19 +67,26 @@ fn estado_arranque(proceso:bool, visible:Option<bool>)->Arranque {
     }
 }
 fn abrir_launcher() -> Result<Arranque,String> {
-    let solicitar=Command::new("gtk-launch").arg("epic-games-launcher")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if !solicitar.is_ok_and(|s|s.success()) {
-        Command::new("setsid").args(["-f","EpicGamesLauncher"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .status().ok().filter(|s|s.success()).ok_or_else(||t("No se pudo iniciar Epic Games Launcher."))?;
+    #[cfg(windows)]
+    {
+        return Err("El cambio de sesión de Epic Games en Windows aún no está soportado; Steam, Minecraft y la importación sí funcionan.".into());
     }
-    let limite=Instant::now()+Duration::from_secs(9);
-    loop {
-        let hay=launcher_abierto();
-        let estado=estado_arranque(hay, crate::procesos::ventana_visible(crate::procesos::Objetivo::Epic));
-        if matches!(estado,Arranque::Visible|Arranque::SinCompositor) || Instant::now()>=limite {return Ok(estado);}
-        std::thread::sleep(Duration::from_millis(350));
+    #[cfg(not(windows))]
+    {
+        let solicitar=Command::new("gtk-launch").arg("epic-games-launcher")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if !solicitar.is_ok_and(|s|s.success()) {
+            Command::new("setsid").args(["-f","EpicGamesLauncher"])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status().ok().filter(|s|s.success()).ok_or_else(||t("No se pudo iniciar Epic Games Launcher."))?;
+        }
+        let limite=Instant::now()+Duration::from_secs(9);
+        loop {
+            let hay=launcher_abierto();
+            let estado=estado_arranque(hay, crate::procesos::ventana_visible(crate::procesos::Objetivo::Epic));
+            if matches!(estado,Arranque::Visible|Arranque::SinCompositor) || Instant::now()>=limite {return Ok(estado);}
+            std::thread::sleep(Duration::from_millis(350));
+        }
     }
 }
 fn aviso_arranque(a:Arranque)->Result<String,String>{

@@ -1,6 +1,6 @@
 name: Release
 
-# Al subir una etiqueta vX.Y.Z se compila Jano y se publica el binario con su SHA-256,
+# Al subir una etiqueta vX.Y.Z se compila Jano para Linux y Windows con sus sumas SHA-256,
 # que es lo que usa el actualizador de la app.
 on:
   push:
@@ -24,7 +24,47 @@ jobs:
         run: |
           cp target/release/jano jano-linux-x86_64
           sha256sum jano-linux-x86_64 | cut -d' ' -f1 > jano-linux-x86_64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-bin
+          path: |
+            jano-linux-x86_64
+            jano-linux-x86_64.sha256
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pruebas
+        run: cargo test --locked
+      - name: Compilar
+        run: cargo build --release --locked
+      - name: Preparar archivos
+        shell: pwsh
+        run: |
+          Copy-Item target/release/jano.exe jano-windows-x86_64.exe
+          (Get-FileHash jano-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower() | Out-File -NoNewline -Encoding ascii jano-windows-x86_64.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-bin
+          path: |
+            jano-windows-x86_64.exe
+            jano-windows-x86_64.exe.sha256
+
+  publicar:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
       - name: Publicar release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" jano-linux-x86_64 jano-linux-x86_64.sha256 --title "Jano $GITHUB_REF_NAME" --generate-notes
+        run: |
+          if [ -f RELEASE_NOTES.md ]; then
+            gh release create "$GITHUB_REF_NAME" jano-linux-x86_64 jano-linux-x86_64.sha256 jano-windows-x86_64.exe jano-windows-x86_64.exe.sha256 --title "Jano $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$GITHUB_REF_NAME" jano-linux-x86_64 jano-linux-x86_64.sha256 jano-windows-x86_64.exe jano-windows-x86_64.exe.sha256 --title "Jano $GITHUB_REF_NAME" --generate-notes
+          fi

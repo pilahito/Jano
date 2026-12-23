@@ -15,16 +15,32 @@ pub struct CuentaSteam {
     pub persona: String,
 }
 
+#[cfg(not(windows))]
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 
+#[cfg(windows)]
+pub fn carpeta() -> Option<PathBuf> {
+    let mut rutas = Vec::new();
+    if let Some(p) = std::env::var_os("ProgramFiles(x86)") {
+        rutas.push(PathBuf::from(p).join("Steam"));
+    }
+    if let Some(p) = std::env::var_os("ProgramFiles") {
+        rutas.push(PathBuf::from(p).join("Steam"));
+    }
+    rutas.push(PathBuf::from("C:\\Steam"));
+    rutas.into_iter().find(|p| p.join("config").exists())
+}
+
+#[cfg(not(windows))]
 pub fn carpeta() -> Option<PathBuf> {
     let h = home();
     [h.join(".local/share/Steam"), h.join(".steam/steam"), h.join(".var/app/com.valvesoftware.Steam/data/Steam")]
         .into_iter().find(|p| p.join("config").exists())
 }
 
+#[cfg(not(windows))]
 fn registro() -> PathBuf {
     let h = home();
     let flatpak = h.join(".var/app/com.valvesoftware.Steam/.steam/registry.vdf");
@@ -51,10 +67,34 @@ pub fn cuentas() -> Vec<CuentaSteam> {
 }
 
 /// Nombre de cuenta con el que Steam entra solo al abrirse.
+#[cfg(not(windows))]
 pub fn activa() -> String {
     std::fs::read_to_string(registro()).ok()
         .map(|t| vdf::leer(&t))
         .and_then(|r| r.ruta(&["Registry", "HKCU", "Software", "Valve", "Steam"]).and_then(|n| n.texto("AutoLoginUser")).map(String::from))
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn activa() -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(o) = Command::new("reg")
+        .args(["query", "HKCU\\Software\\Valve\\Steam", "/v", "AutoLoginUser"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return String::new();
+    };
+    if !o.status.success() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .find_map(|l| {
+            let idx = l.find("REG_SZ")?;
+            Some(l[idx + 6..].trim().to_string())
+        })
         .unwrap_or_default()
 }
 
@@ -74,6 +114,11 @@ pub fn juego_abierto() -> bool {
 
 fn cerrar() -> Result<(), String> {
     if !abierto() { return Ok(()); }
+    #[cfg(windows)]
+    if let Some(exe) = carpeta().map(|c| c.join("steam.exe")).filter(|p| p.exists()) {
+        let _ = Command::new(exe).arg("-shutdown").stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    #[cfg(not(windows))]
     let _ = Command::new("steam").arg("-shutdown").stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let inicio = Instant::now();
     while abierto() && inicio.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(400)); }
@@ -85,6 +130,13 @@ fn cerrar() -> Result<(), String> {
 }
 
 fn abrir() {
+    #[cfg(windows)]
+    {
+        if let Some(exe) = carpeta().map(|c| c.join("steam.exe")).filter(|p| p.exists()) {
+            let _ = Command::new(exe).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        }
+    }
+    #[cfg(not(windows))]
     let _ = Command::new("setsid").args(["-f", "steam"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
@@ -94,6 +146,7 @@ fn copia(p: &PathBuf) {
     if !b.exists() { let _ = std::fs::copy(p, b); }
 }
 
+#[cfg(not(windows))]
 fn poner_autologin(cuenta: &str) -> Result<(), String> {
     let p = registro();
     let t = std::fs::read_to_string(&p).map_err(|e| format!("registry.vdf: {e}"))?;
@@ -103,6 +156,23 @@ fn poner_autologin(cuenta: &str) -> Result<(), String> {
     n.poner("AutoLoginUser", cuenta);
     n.poner("RememberPassword", "1");
     crate::ajustes::escribir_atomico(&p, vdf::escribir(&r).as_bytes()).map_err(|e| format!("registry.vdf: {e}"))
+}
+
+#[cfg(windows)]
+fn poner_autologin(cuenta: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let s1 = Command::new("reg")
+        .args(["add", "HKCU\\Software\\Valve\\Steam", "/v", "AutoLoginUser", "/t", "REG_SZ", "/d", cuenta, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("reg.exe: {e}"))?;
+    let s2 = Command::new("reg")
+        .args(["add", "HKCU\\Software\\Valve\\Steam", "/v", "RememberPassword", "/t", "REG_DWORD", "/d", "1", "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("reg.exe: {e}"))?;
+    if s1.success() && s2.success() { Ok(()) } else { Err("No se pudo actualizar el registro de Steam.".into()) }
 }
 
 fn marcar_reciente(id: &str) -> Result<(), String> {

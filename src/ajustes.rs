@@ -34,10 +34,22 @@ impl Default for Ajustes {
 }
 
 pub fn carpeta() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Temp".into()))
+                .join("AppData")
+                .join("Roaming")
+        });
+    #[cfg(not(windows))]
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty() && std::path::Path::new(v).is_absolute())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
+        });
     let nueva = base.join("jano");
     // Migración desde el nombre anterior (Cuentas de Epic).
     let vieja = base.join("cuentas-epic");
@@ -60,6 +72,11 @@ pub fn escribir_atomico(ruta: &std::path::Path, datos: &[u8]) -> Result<(), Stri
     let res = (|| -> Result<(), String> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
         f.write_all(datos).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+        drop(f);
+        #[cfg(windows)]
+        if ruta.exists() {
+            let _ = std::fs::remove_file(ruta);
+        }
         std::fs::rename(&tmp, ruta).map_err(|e| e.to_string())
     })();
     if res.is_err() { let _ = std::fs::remove_file(&tmp); }

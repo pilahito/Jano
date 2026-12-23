@@ -18,6 +18,7 @@ pub struct CuentaMc {
     pub tipo: String,
 }
 
+#[cfg(not(windows))]
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
@@ -32,29 +33,68 @@ pub fn archivo() -> Option<PathBuf> {
         let p = PathBuf::from(custom.trim());
         if p.is_absolute() && p.is_file() { return Some(p); }
     }
-    let h = home();
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-        .filter(|p| p.is_absolute()).unwrap_or_else(|| h.join(".local/share"));
-    [
-        data.join("PrismLauncher/accounts.json"),
-        h.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/accounts.json"),
-        data.join("multimc/accounts.json"),
-        data.join("MultiMC/accounts.json"),
-        h.join("MultiMC/accounts.json"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
+    #[cfg(windows)]
+    {
+        let mut candidatos = Vec::new();
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            candidatos.push(appdata.join("PrismLauncher\\accounts.json"));
+            candidatos.push(appdata.join("MultiMC\\accounts.json"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidatos.push(local.join("Programs\\PrismLauncher\\accounts.json"));
+        }
+        candidatos.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        let h = home();
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            .filter(|p| p.is_absolute()).unwrap_or_else(|| h.join(".local/share"));
+        [
+            data.join("PrismLauncher/accounts.json"),
+            h.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/accounts.json"),
+            data.join("multimc/accounts.json"),
+            data.join("MultiMC/accounts.json"),
+            h.join("MultiMC/accounts.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
 }
 
 pub fn instalado() -> bool {
     archivo().is_some() || cmd_launcher().is_some()
 }
 
-fn cmd_launcher() -> Option<&'static str> {
+#[cfg(windows)]
+fn cmd_launcher() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for c in ["prismlauncher.exe", "multimc.exe"] {
+            if let Some(hit) = std::env::split_paths(&path)
+                .map(|d| d.join(c))
+                .find(|p| p.is_file())
+            {
+                return Some(hit);
+            }
+        }
+    }
+    let mut extras = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        extras.push(local.join("Programs\\PrismLauncher\\prismlauncher.exe"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        extras.push(pf.join("PrismLauncher\\prismlauncher.exe"));
+    }
+    extras.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn cmd_launcher() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     ["prismlauncher", "multimc"]
         .into_iter()
         .find(|c| std::env::split_paths(&path).any(|d| d.join(c).is_file()))
+        .map(PathBuf::from)
 }
 
 /// Extrae las cuentas de un accounts.json (sin tocar tokens).
@@ -125,7 +165,10 @@ fn cerrar() -> Result<(), String> {
 
 pub fn abrir() {
     if let Some(c) = cmd_launcher() {
-        let _ = Command::new("setsid").args(["-f", c]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        #[cfg(windows)]
+        let _ = Command::new(c).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        #[cfg(not(windows))]
+        let _ = Command::new("setsid").args(["-f"]).arg(c).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
 }
 

@@ -342,7 +342,7 @@ impl App {
                 }
                 ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Importar Kaspersky (.txt)").clicked() {
+                if ui.button("Importar cuentas").clicked() {
                     self.dialogo = Dialogo::Kaspersky {
                         ruta: String::new(),
                         mostrar_otras: false,
@@ -597,28 +597,46 @@ impl App {
             }
         };
 
-        egui::Window::new("Importar Kaspersky (.txt) · experimental")
+        egui::Window::new("Importar Kaspersky / Bitwarden (experimental)")
             .collapsible(false)
             .resizable(true)
-            .default_width(600.0)
+            .default_width(620.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Solo se detectan plataforma, nombre y correo/usuario. Las contraseñas se descartan al momento y nunca se guardan. Borra el .txt al terminar.")
+                    RichText::new("Admite Kaspersky (.txt) y Bitwarden (.csv / .json sin cifrar). Solo se detectan plataforma, nombre y correo/usuario; contraseñas, TOTP y notas se descartan al momento. Borra el archivo al terminar.")
                         .size(12.0)
                         .color(c().aviso),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut ruta).hint_text("/ruta/a/kaspersky-export.txt").desired_width(340.0));
+                    ui.add(egui::TextEdit::singleline(&mut ruta).hint_text("export.txt / bitwarden.csv / bitwarden.json").desired_width(340.0));
                     if ui.button("Elegir…").clicked() {
-                        if let Ok(out) = std::process::Command::new("zenity")
-                            .args(["--file-selection", "--title=Elegir exportación de Kaspersky", "--file-filter=*.txt"])
+                        #[cfg(windows)]
+                        let elegido = {
+                            use std::os::windows::process::CommandExt;
+                            let ps = "Add-Type -AssemblyName System.Windows.Forms; \
+                                $f = New-Object System.Windows.Forms.OpenFileDialog; \
+                                $f.Title = 'Elegir exportación de Kaspersky o Bitwarden'; \
+                                $f.Filter = 'Exportaciones (*.txt;*.csv;*.json)|*.txt;*.csv;*.json'; \
+                                if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }";
+                            std::process::Command::new("powershell")
+                                .args(["-NoProfile", "-Command", ps])
+                                .creation_flags(0x0800_0000)
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        };
+                        #[cfg(not(windows))]
+                        let elegido = std::process::Command::new("zenity")
+                            .args(["--file-selection", "--title=Elegir exportación de Kaspersky o Bitwarden", "--file-filter=Exportaciones | *.txt *.csv *.json"])
                             .output()
-                        {
-                            if out.status.success() {
-                                ruta = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            }
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                        if let Some(p) = elegido.filter(|s| !s.is_empty()) {
+                            ruta = p;
                         }
                     }
                     if ui.button("Analizar").clicked() {
@@ -628,7 +646,7 @@ impl App {
                                 let n_tot = encontradas.len();
                                 let _ = kaspersky::guardar_pendientes(&encontradas);
                                 vista = encontradas;
-                                mensaje = Some((true, format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el .txt al terminar.")));
+                                mensaje = Some((true, format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el archivo al terminar.")));
                             }
                             Err(e) => mensaje = Some((false, e)),
                         }
@@ -785,7 +803,7 @@ impl eframe::App for App {
                 if let Some(pl) = elegida { self.cambiar_plataforma(pl); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("Ajustes")).clicked() { self.dialogo = Dialogo::Ajustes; }
-                    if ui.button("Kaspersky").on_hover_text("Importar cuentas desde un .txt de Kaspersky Password Manager (experimental)").clicked() {
+                    if ui.button("Importar").on_hover_text("Importar cuentas desde Kaspersky (.txt) o Bitwarden (.csv / .json)").clicked() {
                         self.dialogo = Dialogo::Kaspersky {
                             ruta: String::new(),
                             mostrar_otras: false,
