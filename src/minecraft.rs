@@ -27,6 +27,11 @@ pub fn archivo() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("JANO_MINECRAFT_ACCOUNTS").map(PathBuf::from) {
         if p.is_absolute() && p.is_file() { return Some(p); }
     }
+    let custom = crate::ajustes::cargar().multimc_ruta;
+    if !custom.trim().is_empty() {
+        let p = PathBuf::from(custom.trim());
+        if p.is_absolute() && p.is_file() { return Some(p); }
+    }
     let h = home();
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
         .filter(|p| p.is_absolute()).unwrap_or_else(|| h.join(".local/share"));
@@ -46,9 +51,10 @@ pub fn instalado() -> bool {
 }
 
 fn cmd_launcher() -> Option<&'static str> {
-    ["prismlauncher", "multimc"].into_iter().find(|c| {
-        Command::new("sh").args(["-c", &format!("command -v {c}")]).stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
-    })
+    let path = std::env::var_os("PATH")?;
+    ["prismlauncher", "multimc"]
+        .into_iter()
+        .find(|c| std::env::split_paths(&path).any(|d| d.join(c).is_file()))
 }
 
 /// Extrae las cuentas de un accounts.json (sin tocar tokens).
@@ -100,23 +106,18 @@ pub fn cuentas() -> Vec<CuentaMc> {
     archivo().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| leer(&t)).unwrap_or_default()
 }
 
-fn pgrep(args: &[&str]) -> bool {
-    Command::new("pgrep").args(args).stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
-}
-
 pub fn abierto() -> bool {
-    pgrep(&["-x", "prismlauncher"]) || pgrep(&["-x", "MultiMC"])
+    crate::procesos::minecraft_abierto()
 }
 
 /// Hay una partida de Minecraft en marcha (el juego corre en Java con su clase principal).
 pub fn juego_abierto() -> bool {
-    pgrep(&["-f", "net.minecraft.client.main.Main|org.prismlauncher.EntryPoint|org.multimc.EntryPoint"])
+    crate::procesos::minecraft_juego_abierto()
 }
 
 fn cerrar() -> Result<(), String> {
     if !abierto() { return Ok(()); }
-    let _ = Command::new("pkill").args(["-TERM", "-x", "prismlauncher"]).status();
-    let _ = Command::new("pkill").args(["-TERM", "-x", "MultiMC"]).status();
+    let _ = crate::procesos::pedir_cierre_minecraft();
     let inicio = Instant::now();
     while abierto() && inicio.elapsed() < Duration::from_secs(15) { std::thread::sleep(Duration::from_millis(300)); }
     if abierto() { Err(t("No he podido cerrar el launcher de Minecraft. Ciérralo a mano y vuelve a intentarlo.")) } else { Ok(()) }
@@ -133,9 +134,7 @@ fn escribir(nuevo: &str) -> Result<(), String> {
     let p = archivo().ok_or("accounts.json")?;
     let copia = p.with_extension("json.bak-jano");
     if !copia.exists() { let _ = std::fs::copy(&p, &copia); }
-    let tmp = p.with_extension("json.jano-tmp");
-    std::fs::write(&tmp, nuevo).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    crate::ajustes::escribir_atomico(&p, nuevo.as_bytes())
 }
 
 pub fn cambiar(c: &CuentaMc) -> Result<String, String> {

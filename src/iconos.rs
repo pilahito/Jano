@@ -2,7 +2,8 @@
 //! Las imágenes de los juegos se sacan de lo que YA hay en este PC (no se dibujan logotipos):
 //!  - Fortnite: el icono que lleva dentro FortniteLauncher.exe (se extrae con 7z).
 //!  - Rocket League: el icono del tema Papirus.
-//! Elección por cuenta en ~/.config/cuentas-epic/iconos.json.
+//!
+//! Elección por cuenta en ~/.config/jano/iconos.json.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

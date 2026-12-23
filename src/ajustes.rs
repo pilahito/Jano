@@ -20,25 +20,50 @@ pub struct Ajustes {
     pub favoritas: Vec<String>,
     /// Color propio del avatar de cada cuenta (clave -> "#rrggbb").
     pub colores: HashMap<String, String>,
+    /// Ruta opcional a `accounts.json` de MultiMC/Prism (vacío = autodetección XDG).
+    pub multimc_ruta: String,
 }
 
 impl Default for Ajustes {
     fn default() -> Self {
         Self {
             idioma: "auto".into(), tema: "sistema".into(), actualizaciones: true, plataforma: "epic".into(),
-            acento: String::new(), tamano: "normal".into(), favoritas: Vec::new(), colores: HashMap::new(),
+            acento: String::new(), tamano: "normal".into(), favoritas: Vec::new(), colores: HashMap::new(), multimc_ruta: String::new(),
         }
     }
 }
 
 pub fn carpeta() -> PathBuf {
-    let h = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
-    let nueva = h.join(".config/jano");
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty() && std::path::Path::new(v).is_absolute())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config"));
+    let nueva = base.join("jano");
     // Migración desde el nombre anterior (Cuentas de Epic).
-    let vieja = h.join(".config/cuentas-epic");
+    let vieja = base.join("cuentas-epic");
     if !nueva.exists() && vieja.exists() { let _ = std::fs::rename(&vieja, &nueva); }
     let _ = std::fs::create_dir_all(nueva.join("iconos"));
     nueva
+}
+
+/// Escritura atómica en disco: temporal + sync_all + rename, rechazando enlaces simbólicos.
+pub fn escribir_atomico(ruta: &std::path::Path, datos: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if std::fs::symlink_metadata(ruta).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("No se sobrescribe un enlace simbólico: {}", ruta.display()));
+    }
+    let padre = ruta.parent().ok_or("Ruta sin directorio padre")?;
+    std::fs::create_dir_all(padre).map_err(|e| e.to_string())?;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let tmp = padre.join(format!(".jano-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(datos).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, ruta).map_err(|e| e.to_string())
+    })();
+    if res.is_err() { let _ = std::fs::remove_file(&tmp); }
+    res
 }
 
 pub fn desde_json(v: &serde_json::Value) -> Ajustes {
@@ -53,13 +78,14 @@ pub fn desde_json(v: &serde_json::Value) -> Ajustes {
         tamano: s("tamano", &d.tamano),
         favoritas: v.get("favoritas").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default(),
         colores: v.get("colores").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default(),
+        multimc_ruta: s("multimc_ruta", ""),
     }
 }
 
 pub fn a_json(a: &Ajustes) -> serde_json::Value {
     serde_json::json!({
         "idioma": a.idioma, "tema": a.tema, "actualizaciones": a.actualizaciones, "plataforma": a.plataforma,
-        "acento": a.acento, "tamano": a.tamano, "favoritas": a.favoritas, "colores": a.colores,
+        "acento": a.acento, "tamano": a.tamano, "favoritas": a.favoritas, "colores": a.colores, "multimc_ruta": a.multimc_ruta,
     })
 }
 
@@ -71,7 +97,7 @@ pub fn cargar() -> Ajustes {
 }
 
 pub fn guardar(a: &Ajustes) {
-    if let Ok(t) = serde_json::to_string_pretty(&a_json(a)) { let _ = std::fs::write(carpeta().join("ajustes.json"), t); }
+    if let Ok(t) = serde_json::to_vec_pretty(&a_json(a)) { let _ = escribir_atomico(&carpeta().join("ajustes.json"), &t); }
 }
 
 /// Nombres que la persona puso a cuentas que no se guardan con nombre (p. ej. Steam: "steam:<id>").
@@ -82,7 +108,7 @@ pub fn alias() -> HashMap<String, String> {
 pub fn poner_alias(clave: &str, nombre: &str) {
     let mut m = alias();
     if nombre.trim().is_empty() { m.remove(clave); } else { m.insert(clave.to_string(), nombre.trim().to_string()); }
-    if let Ok(t) = serde_json::to_string_pretty(&m) { let _ = std::fs::write(carpeta().join("alias.json"), t); }
+    if let Ok(t) = serde_json::to_vec_pretty(&m) { let _ = escribir_atomico(&carpeta().join("alias.json"), &t); }
 }
 
 #[cfg(test)]
@@ -101,9 +127,11 @@ mod pruebas {
 
     #[test]
     fn ida_y_vuelta() {
-        let mut a = Ajustes::default();
-        a.acento = "#5ff2c0".into();
-        a.favoritas = vec!["Pilahito".into()];
+        let mut a = Ajustes {
+            acento: "#5ff2c0".into(),
+            favoritas: vec!["Pilahito".into()],
+            ..Default::default()
+        };
         a.colores.insert("steam:1".into(), "#ff6b8a".into());
         assert_eq!(desde_json(&a_json(&a)), a);
     }

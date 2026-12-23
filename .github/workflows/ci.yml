@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main, mejoras-jano]
+  pull_request:
+
+jobs:
+  verificar:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencias de Linux
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Instalar toolchain de Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Comprobar Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Ejecutar pruebas
+        run: cargo test --locked

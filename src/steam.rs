@@ -63,17 +63,13 @@ pub fn avatar(id: &str) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-fn pgrep(args: &[&str]) -> bool {
-    Command::new("pgrep").args(args).stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
-}
-
 pub fn abierto() -> bool {
-    pgrep(&["-x", "steam"]) || pgrep(&["-x", "steamwebhelper"])
+    crate::procesos::steam_abierto()
 }
 
 /// Hay un juego de Steam en marcha (Steam lo lanza con "reaper SteamLaunch").
 pub fn juego_abierto() -> bool {
-    pgrep(&["-f", "SteamLaunch AppId="])
+    crate::procesos::steam_juego_abierto()
 }
 
 fn cerrar() -> Result<(), String> {
@@ -82,7 +78,7 @@ fn cerrar() -> Result<(), String> {
     let inicio = Instant::now();
     while abierto() && inicio.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(400)); }
     if abierto() {
-        let _ = Command::new("pkill").args(["-TERM", "-x", "steam"]).status();
+        let _ = crate::procesos::pedir_cierre_steam();
         std::thread::sleep(Duration::from_secs(3));
     }
     if abierto() { Err(t("No he podido cerrar Steam. Ciérralo a mano y vuelve a intentarlo.")) } else { Ok(()) }
@@ -106,7 +102,7 @@ fn poner_autologin(cuenta: &str) -> Result<(), String> {
     let n = r.ruta_mut(&["Registry", "HKCU", "Software", "Valve", "Steam"]).ok_or("registry.vdf")?;
     n.poner("AutoLoginUser", cuenta);
     n.poner("RememberPassword", "1");
-    std::fs::write(&p, vdf::escribir(&r)).map_err(|e| format!("registry.vdf: {e}"))
+    crate::ajustes::escribir_atomico(&p, vdf::escribir(&r).as_bytes()).map_err(|e| format!("registry.vdf: {e}"))
 }
 
 fn marcar_reciente(id: &str) -> Result<(), String> {
@@ -125,7 +121,7 @@ fn marcar_reciente(id: &str) -> Result<(), String> {
             }
         }
     }
-    std::fs::write(&p, vdf::escribir(&r)).map_err(|e| format!("loginusers.vdf: {e}"))
+    crate::ajustes::escribir_atomico(&p, vdf::escribir(&r).as_bytes()).map_err(|e| format!("loginusers.vdf: {e}"))
 }
 
 pub fn cambiar(c: &CuentaSteam) -> Result<String, String> {
@@ -165,5 +161,5 @@ pub fn olvidar(id: &str) -> Result<(), String> {
     copia(&p);
     let mut r = vdf::leer(&txt);
     if let Some(users) = r.hijo_mut("users").and_then(Nodo::obj_mut) { users.retain(|(uid, _)| uid != id); }
-    std::fs::write(&p, vdf::escribir(&r)).map_err(|e| e.to_string())
+    crate::ajustes::escribir_atomico(&p, vdf::escribir(&r).as_bytes())
 }

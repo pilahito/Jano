@@ -9,6 +9,7 @@ mod cuentas;
 mod galeria;
 mod i18n;
 mod iconos;
+mod kaspersky;
 mod llavero;
 mod minecraft;
 mod steam;
@@ -92,6 +93,7 @@ enum Dialogo {
     Galeria { cuenta: String, buscar: String },
     Anadir(String),
     Ajustes,
+    Kaspersky { ruta: String, mostrar_otras: bool, vista: Vec<kaspersky::CuentaDetectada>, mensaje: Option<(bool, String)> },
 }
 
 struct App {
@@ -338,7 +340,18 @@ impl App {
                 if ui.button(t("Imagen propia…")).clicked() {
                     if let Some(rp) = iconos::elegir_imagen() { elegido = Some(rp.into()); }
                 }
+                ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Importar Kaspersky (.txt)").clicked() {
+                    self.dialogo = Dialogo::Kaspersky {
+                        ruta: String::new(),
+                        mostrar_otras: false,
+                        vista: kaspersky::cargar_pendientes(),
+                        mensaje: None,
+                    };
+                }
                 if ui.button(t("Cerrar")).clicked() { cerrar = true; }
+            });
             });
             if self.galeria_rx.is_some() { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new(t("Buscando juegos y launchers en tu PC…")).color(c().tenue)); }); }
             ui.add_space(4.0);
@@ -527,6 +540,9 @@ impl App {
                 ui.label(t("Actualizaciones"));
                 ui.checkbox(&mut self.ajustes.actualizaciones, t("Buscar versiones nuevas al abrir"));
                 ui.end_row();
+                ui.label("MultiMC / Prism");
+                ui.add(egui::TextEdit::singleline(&mut self.ajustes.multimc_ruta).hint_text("accounts.json (opcional)"));
+                ui.end_row();
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -544,6 +560,145 @@ impl App {
             ajustes::guardar(&self.ajustes);
             if self.ajustes.idioma != antes.idioma { i18n::poner(&self.ajustes.idioma); self.poner_fuentes(ctx); self.recargar(); }
             if self.ajustes.tema != antes.tema || self.ajustes.acento != antes.acento { tema::aplicar(ctx, &self.ajustes.tema, &self.ajustes.acento); }
+        }
+        cerrar
+    }
+    fn ventana_kaspersky(&mut self, ctx: &egui::Context) -> bool {
+        let mut cerrar = false;
+        let mut entrar: Option<(Plataforma, String, String)> = None;
+        let (mut ruta, mut mostrar_otras, mut vista, mut mensaje) = match std::mem::replace(&mut self.dialogo, Dialogo::Ninguno) {
+            Dialogo::Kaspersky { ruta, mostrar_otras, vista, mensaje } => (ruta, mostrar_otras, vista, mensaje),
+            otro => {
+                self.dialogo = otro;
+                return false;
+            }
+        };
+
+        let existentes_epic: Vec<String> = llavero::guardadas();
+        let existentes_steam: Vec<String> = steam::cuentas().into_iter().flat_map(|c| [c.cuenta, c.persona]).collect();
+        let existentes_mc: Vec<String> = minecraft::cuentas().into_iter().map(|c| c.nombre).collect();
+        let ya_esta = |cd: &kaspersky::CuentaDetectada| -> bool {
+            let alias = cd.alias_sugerido().to_ascii_lowercase();
+            let usr = cd.usuario.to_ascii_lowercase();
+            match cd.plataforma {
+                kaspersky::PlataformaDetectada::Epic => existentes_epic.iter().any(|x| {
+                    let xl = x.to_ascii_lowercase();
+                    xl == alias || xl == usr
+                }),
+                kaspersky::PlataformaDetectada::Steam => existentes_steam.iter().any(|x| {
+                    let xl = x.to_ascii_lowercase();
+                    xl == alias || xl == usr
+                }),
+                kaspersky::PlataformaDetectada::Minecraft => existentes_mc.iter().any(|x| {
+                    let xl = x.to_ascii_lowercase();
+                    xl == alias || xl == usr
+                }),
+                kaspersky::PlataformaDetectada::Otra(_) => false,
+            }
+        };
+
+        egui::Window::new("Importar Kaspersky (.txt) · experimental")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(600.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Solo se detectan plataforma, nombre y correo/usuario. Las contraseñas se descartan al momento y nunca se guardan. Borra el .txt al terminar.")
+                        .size(12.0)
+                        .color(c().aviso),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut ruta).hint_text("/ruta/a/kaspersky-export.txt").desired_width(340.0));
+                    if ui.button("Elegir…").clicked() {
+                        if let Ok(out) = std::process::Command::new("zenity")
+                            .args(["--file-selection", "--title=Elegir exportación de Kaspersky", "--file-filter=*.txt"])
+                            .output()
+                        {
+                            if out.status.success() {
+                                ruta = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            }
+                        }
+                    }
+                    if ui.button("Analizar").clicked() {
+                        match kaspersky::leer_archivo(std::path::Path::new(ruta.trim())) {
+                            Ok(encontradas) => {
+                                let n_sop = encontradas.iter().filter(|x| x.plataforma.soportada()).count();
+                                let n_tot = encontradas.len();
+                                let _ = kaspersky::guardar_pendientes(&encontradas);
+                                vista = encontradas;
+                                mensaje = Some((true, format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el .txt al terminar.")));
+                            }
+                            Err(e) => mensaje = Some((false, e)),
+                        }
+                    }
+                });
+                ui.checkbox(&mut mostrar_otras, "Mostrar también otras plataformas (solo informativo)");
+                if let Some((ok, m)) = &mensaje {
+                    ui.label(RichText::new(m).size(12.0).color(if *ok { c().ok } else { c().peligro }));
+                }
+                ui.add_space(6.0);
+
+                let mut quitar_idx = None;
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    if vista.is_empty() {
+                        ui.label(RichText::new("No hay cuentas detectadas todavía.").color(c().tenue));
+                    }
+                    for (idx, cd) in vista.iter().enumerate() {
+                        if !mostrar_otras && !cd.plataforma.soportada() {
+                            continue;
+                        }
+                        let presente = ya_esta(cd);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("[{}]", cd.plataforma.etiqueta())).strong());
+                            ui.label(cd.alias_sugerido());
+                            ui.label(RichText::new(&cd.usuario).color(c().tenue));
+                            if cd.plataforma.soportada() {
+                                if presente {
+                                    ui.label(RichText::new("✓ Añadida").color(c().ok));
+                                } else {
+                                    ui.label(RichText::new("Pendiente").color(c().aviso));
+                                }
+                                if ui.button("Copiar").clicked() {
+                                    ctx.copy_text(cd.usuario.clone());
+                                    mensaje = Some((true, format!("Usuario copiado: {}", cd.usuario)));
+                                }
+                                if ui.button("Entrar").clicked() {
+                                    let pl = match cd.plataforma {
+                                        kaspersky::PlataformaDetectada::Epic => Plataforma::Epic,
+                                        kaspersky::PlataformaDetectada::Steam => Plataforma::Steam,
+                                        kaspersky::PlataformaDetectada::Minecraft => Plataforma::Minecraft,
+                                        kaspersky::PlataformaDetectada::Otra(_) => Plataforma::Epic,
+                                    };
+                                    entrar = Some((pl, cd.alias_sugerido(), cd.usuario.clone()));
+                                }
+                                if ui.button("Quitar").clicked() {
+                                    quitar_idx = Some(idx);
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(i) = quitar_idx {
+                    vista.remove(i);
+                    let _ = kaspersky::guardar_pendientes(&vista);
+                }
+                ui.add_space(6.0);
+                if ui.button(t("Cerrar")).clicked() {
+                    cerrar = true;
+                }
+            });
+
+        if let Some((pl, alias, usuario)) = entrar {
+            ctx.copy_text(usuario.clone());
+            self.cambiar_plataforma(pl);
+            self.aviso = Some((true, format!("Usuario copiado ({usuario}). Inicia sesión y 2FA en la ventana oficial.")));
+            self.dialogo = Dialogo::Anadir(alias);
+            return false;
+        }
+        if !cerrar {
+            self.dialogo = Dialogo::Kaspersky { ruta, mostrar_otras, vista, mensaje };
         }
         cerrar
     }
@@ -630,6 +785,14 @@ impl eframe::App for App {
                 if let Some(pl) = elegida { self.cambiar_plataforma(pl); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("Ajustes")).clicked() { self.dialogo = Dialogo::Ajustes; }
+                    if ui.button("Kaspersky").on_hover_text("Importar cuentas desde un .txt de Kaspersky Password Manager (experimental)").clicked() {
+                        self.dialogo = Dialogo::Kaspersky {
+                            ruta: String::new(),
+                            mostrar_otras: false,
+                            vista: kaspersky::cargar_pendientes(),
+                            mensaje: None,
+                        };
+                    }
                     if ui.add_enabled(!ocupado, egui::Button::new(t("Actualizar"))).clicked() { self.recargar(); self.aviso = None; }
                     ui.add_space(8.0);
                     let nombre = self.plataforma.nombre();
@@ -878,9 +1041,10 @@ impl eframe::App for App {
             if fin { self.dialogo = Dialogo::Ninguno; }
         }
         if matches!(self.dialogo, Dialogo::Ajustes) && self.ventana_ajustes(ctx) { self.dialogo = Dialogo::Ninguno; }
+        if matches!(self.dialogo, Dialogo::Kaspersky { .. }) && self.ventana_kaspersky(ctx) { self.dialogo = Dialogo::Ninguno; }
         let plataforma = self.plataforma;
         match &mut self.dialogo {
-            Dialogo::Ninguno | Dialogo::Galeria { .. } | Dialogo::Ajustes => {}
+            Dialogo::Ninguno | Dialogo::Galeria { .. } | Dialogo::Ajustes | Dialogo::Kaspersky { .. } => {}
             Dialogo::CambiarCerrandoFortnite { clave, nombre } => {
                 let mut confirmar=false;
                 egui::Window::new(t("Cerrar Fortnite y cambiar de cuenta")).collapsible(false).resizable(false)

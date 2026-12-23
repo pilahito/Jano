@@ -5,6 +5,14 @@
 Cambia de cuenta local de **Epic Games**, **Steam** y **Minecraft** (Prism Launcher / MultiMC) en Linux, al estilo de TcNo Account Switcher.
 *Switch locally saved Epic Games, Steam and Minecraft accounts on Linux.*
 
+## Novedades de 1.2.2
+
+- Detección y cierre seguro por `/proc` + `pidfd` extendidos también a **Steam** y **Minecraft** (sin `pgrep`/`pkill`).
+- Escrituras atómicas (`temporal + sync_all + rename`) en `ajustes.json`, `alias.json`, `registry.vdf`, `loginusers.vdf` y `accounts.json`, respetando `XDG_CONFIG_HOME` y añadiendo ruta opcional de MultiMC/Prism en Ajustes (además de `JANO_MINECRAFT_ACCOUNTS`).
+- Actualizador endurecido: URLs `https://` estrictas y verificación SHA-256 en Rust puro (sin `sha256sum`).
+- **Importador asistido de Kaspersky (`.txt`, experimental)**: detecta cuentas de Epic, Steam y Minecraft descartando las contraseñas en memoria para entrar mediante la ventana oficial de cada launcher.
+- Flujo de CI en GitHub Actions (`cargo clippy --all-targets -- -D warnings` y `cargo test --locked`).
+
 ## Novedades de 1.2.1
 
 - Apertura y cambio de cuenta de Epic con comprobación del proceso y de su ventana cuando Hyprland permite detectarla. **Mostrar Epic** permite reintentar la apertura sin cambiar de cuenta.
