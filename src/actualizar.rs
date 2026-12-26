@@ -6,9 +6,19 @@ use std::process::Command;
 
 pub const REPO: &str = "pilahito/Jano";
 pub const ACTUAL: &str = env!("CARGO_PKG_VERSION");
-#[cfg(windows)]
+
+#[cfg(any(target_os = "windows", test))]
+pub fn nombre_binario_para_os(es_windows: bool) -> &'static str {
+    if es_windows {
+        "jano-windows-x86_64.exe"
+    } else {
+        "jano-linux-x86_64"
+    }
+}
+
+#[cfg(target_os = "windows")]
 const BINARIO: &str = "jano-windows-x86_64.exe";
-#[cfg(not(windows))]
+#[cfg(not(target_os = "windows"))]
 const BINARIO: &str = "jano-linux-x86_64";
 
 #[derive(Clone, Debug)]
@@ -49,7 +59,7 @@ fn pedir(url: &str) -> Result<ureq::Response, Box<ureq::Error>> {
 }
 
 /// Calcula SHA-256 (FIPS 180-4) en Rust puro sin depender de `sha256sum`.
-fn sha256_hex(datos: &[u8]) -> String {
+pub fn sha256_hex(datos: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -154,8 +164,86 @@ pub fn buscar() -> Result<Option<Version>, String> {
     }))
 }
 
+/// Comprueba si la ruta pertenece a un directorio gestionado por el sistema (AUR, paquetes, Flatpak o Windows).
+#[cfg(any(target_os = "windows", test))]
+pub fn ruta_es_de_sistema_windows(exe: &str) -> bool {
+    let norm = exe.replace('/', "\\").to_ascii_lowercase();
+    let sin_unidad = norm
+        .split_once(":\\")
+        .map_or(norm.as_str(), |(_, rest)| rest);
+    sin_unidad.starts_with("program files\\")
+        || sin_unidad.starts_with("program files (x86)\\")
+        || sin_unidad.starts_with("windows\\")
+}
+
+pub fn ruta_es_de_sistema(exe: &std::path::Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        ruta_es_de_sistema_windows(&exe.to_string_lossy())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ["/usr/bin", "/usr/local/bin", "/opt", "/app"]
+            .iter()
+            .any(|pref| exe.starts_with(pref))
+    }
+}
+
+/// Elimina el binario antiguo `jano.exe.old` tras una autoactualización en Windows.
+pub fn limpiar_anterior() {
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe() {
+        for ext in ["old", "anterior"] {
+            let p = exe.with_extension(ext);
+            if p.is_file() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ruta_escribible(ruta: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(ruta.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` es una cadena C válida terminada en nulo.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn ruta_escribible(ruta: &std::path::Path) -> bool {
+    !std::fs::metadata(ruta)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(true)
+}
+
+pub fn es_instalacion_sistema_en(
+    exe: &std::path::Path,
+    padre_escribible: bool,
+    exe_escribible: bool,
+) -> bool {
+    ruta_es_de_sistema(exe) || !padre_escribible || !exe_escribible
+}
+
+/// Indica si el ejecutable actual está gestionado por el sistema o no es escribible por el usuario.
+pub fn es_instalacion_sistema() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return true;
+    };
+    let exe_real = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let padre = exe_real.parent().unwrap_or(std::path::Path::new("/"));
+    es_instalacion_sistema_en(&exe_real, ruta_escribible(padre), ruta_escribible(&exe_real))
+}
+
 /// Descarga, verifica con SHA-256 en Rust puro y reemplaza el ejecutable actual.
 pub fn instalar(v: &Version) -> Result<String, String> {
+    if es_instalacion_sistema() {
+        return Err(t(
+            "Esta instalación está gestionada por el sistema. Actualiza Jano con tu gestor de paquetes.",
+        ));
+    }
     let (Some(bin), Some(suma)) = (&v.binario, &v.suma) else {
         return Err(t(
             "Esta versión no trae binario para tu sistema; ábrela en GitHub.",
@@ -195,9 +283,9 @@ pub fn instalar(v: &Version) -> Result<String, String> {
         std::fs::set_permissions(&nuevo, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
     }
-    let copia = exe.with_extension("anterior");
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
+        let copia = exe.with_extension("old");
         // En Windows no se puede sobrescribir un .exe en ejecución, pero sí renombrarlo.
         if copia.exists() {
             let _ = std::fs::remove_file(&copia);
@@ -208,8 +296,9 @@ pub fn instalar(v: &Version) -> Result<String, String> {
             return Err(e.to_string());
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(target_os = "windows"))]
     {
+        let copia = exe.with_extension("anterior");
         let _ = std::fs::copy(&exe, &copia);
         std::fs::rename(&nuevo, &exe).map_err(|e| e.to_string())?;
     }
@@ -258,5 +347,32 @@ mod pruebas {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn detecta_instalaciones_de_sistema() {
+        use std::path::Path;
+        for sys in [
+            "/usr/bin/jano",
+            "/usr/local/bin/jano",
+            "/opt/jano/jano",
+            "/app/bin/jano",
+        ] {
+            assert!(ruta_es_de_sistema(Path::new(sys)));
+            assert!(es_instalacion_sistema_en(Path::new(sys), true, true));
+        }
+        let user_bin = Path::new("/home/david/.local/bin/jano");
+        assert!(!ruta_es_de_sistema(user_bin));
+        assert!(!es_instalacion_sistema_en(user_bin, true, true));
+        assert!(es_instalacion_sistema_en(user_bin, false, true));
+        assert!(es_instalacion_sistema_en(user_bin, true, false));
+
+        assert!(ruta_es_de_sistema_windows(r"C:\Program Files\Jano\jano.exe"));
+        assert!(ruta_es_de_sistema_windows(r"C:\Program Files (x86)\Jano\jano.exe"));
+        assert!(ruta_es_de_sistema_windows(r"C:\Windows\System32\jano.exe"));
+        assert!(!ruta_es_de_sistema_windows(r"C:\Users\david\Apps\Jano\jano.exe"));
+
+        assert_eq!(nombre_binario_para_os(false), "jano-linux-x86_64");
+        assert_eq!(nombre_binario_para_os(true), "jano-windows-x86_64.exe");
     }
 }

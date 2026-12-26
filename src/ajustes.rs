@@ -58,29 +58,95 @@ pub fn carpeta() -> PathBuf {
     nueva
 }
 
-/// Escritura atómica en disco: temporal + sync_all + rename, rechazando enlaces simbólicos.
-pub fn escribir_atomico(ruta: &std::path::Path, datos: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn rechazar_symlink(ruta: &std::path::Path) -> Result<(), String> {
     if std::fs::symlink_metadata(ruta).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("No se sobrescribe un enlace simbólico: {}", ruta.display()));
     }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        };
+        let wide = crate::win::os_to_wide(ruta.as_os_str());
+        // SAFETY: `wide` termina en nulo y es válido durante toda la llamada.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "No se sobrescribe un enlace simbólico o reparse point: {}",
+                ruta.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Escritura atómica en disco: temporal en el mismo directorio + sync_all + rename/MoveFileExW,
+/// rechazando enlaces simbólicos y reparse points. Con `privado = true` aplica `0o600` en Unix.
+pub fn escribir_atomico_privado(ruta: &std::path::Path, datos: &[u8], privado: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    rechazar_symlink(ruta)?;
     let padre = ruta.parent().ok_or("Ruta sin directorio padre")?;
     std::fs::create_dir_all(padre).map_err(|e| e.to_string())?;
     static N: AtomicU64 = AtomicU64::new(0);
     let tmp = padre.join(format!(".jano-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let res = (|| -> Result<(), String> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if privado {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
         f.write_all(datos).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
         drop(f);
-        #[cfg(windows)]
-        if ruta.exists() {
-            let _ = std::fs::remove_file(ruta);
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let _ = privado;
+            let src_w = crate::win::os_to_wide(tmp.as_os_str());
+            let dst_w = crate::win::os_to_wide(ruta.as_os_str());
+            // SAFETY: ambas cadenas UTF-16 terminan en nulo y permanecen válidas durante la llamada.
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok(())
         }
-        std::fs::rename(&tmp, ruta).map_err(|e| e.to_string())
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::fs::rename(&tmp, ruta).map_err(|e| e.to_string())
+        }
     })();
     if res.is_err() { let _ = std::fs::remove_file(&tmp); }
     res
+}
+
+/// Escritura atómica en disco: temporal + sync_all + rename, rechazando enlaces simbólicos.
+pub fn escribir_atomico(ruta: &std::path::Path, datos: &[u8]) -> Result<(), String> {
+    escribir_atomico_privado(ruta, datos, false)
+}
+
+/// Escritura atómica conservando un respaldo `<archivo>.bak` del estado previo válido.
+pub fn escribir_atomico_con_backup(ruta: &std::path::Path, datos: &[u8], privado: bool) -> Result<(), String> {
+    rechazar_symlink(ruta)?;
+    if ruta.is_file() {
+        let mut nombre = ruta.file_name().ok_or("Ruta sin nombre de archivo")?.to_os_string();
+        nombre.push(".bak");
+        let bak = ruta.with_file_name(nombre);
+        let previo = std::fs::read(ruta).map_err(|e| e.to_string())?;
+        escribir_atomico_privado(&bak, &previo, privado)?;
+    }
+    escribir_atomico_privado(ruta, datos, privado)
 }
 
 pub fn desde_json(v: &serde_json::Value) -> Ajustes {

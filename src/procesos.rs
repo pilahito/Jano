@@ -1,17 +1,18 @@
-//! Detección y cierre seguro de procesos de Epic, Steam y Minecraft.
-//! En Linux usa `/proc` y `pidfd` (evita falsos positivos de `pgrep -f` / `pkill -f`).
-//! En Windows usa `tasklist /FO CSV /NH` y `taskkill` sin ventanas de consola.
+//! Detección y cierre seguro de procesos de Epic, Heroic, Steam y Minecraft.
+//! En Linux usa `/proc`, `pidfd` y Hyprland (estrictamente bajo `cfg(target_os = "linux")`).
+//! En Windows usa ToolHelp32, `QueryFullProcessImageNameW`, `EnumWindows` (`WM_CLOSE`),
+//! `ShowWindow` / `SetForegroundWindow` y `TerminateProcess` solo tras confirmación forzada.
 
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::{fs, io};
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::{fs, io};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Objetivo {
@@ -28,7 +29,53 @@ impl Objetivo {
     }
 }
 
-#[cfg(unix)]
+/// Clasificación pura de ejecutables de Windows (`.exe`).
+/// Permite probar en Linux que cerrar Epic/Heroic jamás coincide con Fortnite u otros juegos.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipoWin {
+    Epic,
+    Fortnite,
+    Heroic,
+    Steam,
+    Minecraft,
+    MinecraftJuego,
+    Ninguno,
+}
+
+pub fn base_nombre(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+pub fn es_exe_fortnite(nombre_lower: &str) -> bool {
+    matches!(
+        nombre_lower,
+        "fortniteclient-win64-shipping.exe"
+            | "fortniteclient-win64-shipping_eac.exe"
+            | "fortniteclient-win64-shipping_eac_eos.exe"
+            | "fortniteclient-win64-shipping_be.exe"
+            | "fortnitelauncher.exe"
+            | "fortnitebootstrapper.exe"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn clasificar_proceso_windows(exe_path: &str) -> TipoWin {
+    let nombre = base_nombre(exe_path).to_ascii_lowercase();
+    if es_exe_fortnite(&nombre) {
+        return TipoWin::Fortnite;
+    }
+    match nombre.as_str() {
+        "epicgameslauncher.exe" => TipoWin::Epic,
+        "heroic.exe" => TipoWin::Heroic,
+        "steam.exe" | "steamwebhelper.exe" => TipoWin::Steam,
+        "prismlauncher.exe" | "multimc.exe" => TipoWin::Minecraft,
+        "javaw.exe" => TipoWin::MinecraftJuego,
+        _ => TipoWin::Ninguno,
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tipo {
     Epic,
@@ -41,14 +88,9 @@ enum Tipo {
     Ninguno,
 }
 
-#[cfg(unix)]
-fn base(s: &str) -> &str {
-    s.rsplit(['/', '\\']).next().unwrap_or("")
-}
-
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn tipo(exe: &str, args: &[&str]) -> Tipo {
-    let exe = base(exe.strip_suffix(" (deleted)").unwrap_or(exe));
+    let exe = base_nombre(exe.strip_suffix(" (deleted)").unwrap_or(exe));
 
     if exe == "EpicGamesLauncher" {
         return Tipo::Epic;
@@ -85,15 +127,12 @@ fn tipo(exe: &str, args: &[&str]) -> Tipo {
         return Tipo::Ninguno;
     }
     for a in args.iter().take(3) {
-        match base(a).to_ascii_lowercase().as_str() {
-            "epicgameslauncher.exe" => return Tipo::Epic,
-            "fortniteclient-win64-shipping.exe"
-            | "fortniteclient-win64-shipping_eac.exe"
-            | "fortniteclient-win64-shipping_eac_eos.exe"
-            | "fortniteclient-win64-shipping_be.exe"
-            | "fortnitelauncher.exe"
-            | "fortnitebootstrapper.exe" => return Tipo::Fortnite,
-            _ => {}
+        let lower = base_nombre(a).to_ascii_lowercase();
+        if lower == "epicgameslauncher.exe" {
+            return Tipo::Epic;
+        }
+        if es_exe_fortnite(&lower) {
+            return Tipo::Fortnite;
         }
     }
     if args
@@ -106,7 +145,7 @@ fn tipo(exe: &str, args: &[&str]) -> Tipo {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn leer(p: &Path) -> Tipo {
     let Ok(md) = p.metadata() else {
         return Tipo::Ninguno;
@@ -128,7 +167,7 @@ fn leer(p: &Path) -> Tipo {
     )
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn lista() -> impl Iterator<Item = (i32, PathBuf)> {
     fs::read_dir("/proc").into_iter().flatten().filter_map(|x| {
         let x = x.ok()?;
@@ -137,7 +176,7 @@ fn lista() -> impl Iterator<Item = (i32, PathBuf)> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn coincide(o: Objetivo, t: Tipo) -> bool {
     matches!(
         (o, t),
@@ -145,48 +184,48 @@ fn coincide(o: Objetivo, t: Tipo) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn abierto(o: Objetivo) -> bool {
     lista().any(|(_, p)| coincide(o, leer(&p)))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn otro_juego() -> bool {
     lista().any(|(_, p)| leer(&p) == Tipo::OtroJuego)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn juego() -> bool {
     lista().any(|(_, p)| matches!(leer(&p), Tipo::Fortnite | Tipo::OtroJuego))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn steam_abierto() -> bool {
     lista().any(|(_, p)| leer(&p) == Tipo::Steam)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn steam_juego_abierto() -> bool {
     lista().any(|(_, p)| leer(&p) == Tipo::SteamJuego)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn minecraft_abierto() -> bool {
     lista().any(|(_, p)| leer(&p) == Tipo::Minecraft)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn minecraft_juego_abierto() -> bool {
     lista().any(|(_, p)| leer(&p) == Tipo::MinecraftJuego)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn direccion_valida(addr: &str) -> bool {
     addr.strip_prefix("0x")
         .is_some_and(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn ventana_visible(o: Objetivo) -> Option<bool> {
     let salida = std::process::Command::new("hyprctl")
         .args(["-j", "clients"])
@@ -209,7 +248,7 @@ pub fn ventana_visible(o: Objetivo) -> Option<bool> {
     }))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn pedir_cierre_ventanas(o: Objetivo) -> io::Result<usize> {
     use std::process::Command;
     let salida = Command::new("hyprctl").args(["-j", "clients"]).output()?;
@@ -240,7 +279,7 @@ pub fn pedir_cierre_ventanas(o: Objetivo) -> io::Result<usize> {
     Ok(n)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn abrir_fd(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: `pidfd_open` recibe un PID válido y devuelve un descriptor nuevo o `-1`.
     let n = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as i32;
@@ -252,7 +291,7 @@ fn abrir_fd(pid: i32) -> io::Result<OwnedFd> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn senal(fd: &OwnedFd, sig: i32) -> io::Result<()> {
     // SAFETY: `fd` es un pidfd válido abierto y `siginfo` nulo es aceptado por el kernel.
     let r = unsafe {
@@ -276,7 +315,7 @@ fn senal(fd: &OwnedFd, sig: i32) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn esperar(fd: &OwnedFd, ms: i32) -> io::Result<bool> {
     let mut d = libc::pollfd {
         fd: fd.as_raw_fd(),
@@ -292,7 +331,7 @@ fn esperar(fd: &OwnedFd, ms: i32) -> io::Result<bool> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn detener(fd: &OwnedFd) -> io::Result<()> {
     senal(fd, libc::SIGTERM)?;
     if !esperar(fd, 1200)? {
@@ -304,7 +343,7 @@ fn detener(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn pedir_cierre_tipo(esperado: Tipo) -> io::Result<()> {
     for (pid, p) in lista().filter(|(_, p)| leer(p) == esperado) {
         let fd = match abrir_fd(pid) {
@@ -319,22 +358,22 @@ fn pedir_cierre_tipo(esperado: Tipo) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn pedir_cierre_epic() -> io::Result<()> {
     pedir_cierre_tipo(Tipo::Epic)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn pedir_cierre_steam() -> io::Result<()> {
     pedir_cierre_tipo(Tipo::Steam)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn pedir_cierre_minecraft() -> io::Result<()> {
     pedir_cierre_tipo(Tipo::Minecraft)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn cerrar(o: Objetivo) -> Result<String, String> {
     use crate::i18n::tf;
     let mut vistos = 0;
@@ -363,152 +402,233 @@ pub fn cerrar(o: Objetivo) -> Result<String, String> {
     ))
 }
 
-#[cfg(windows)]
-fn procesos_windows() -> Vec<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(out) = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return Vec::new();
+#[cfg(target_os = "windows")]
+pub fn listar_procesos_windows() -> Vec<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
-    if !out.status.success() {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let trimmed = l.trim();
-            let rest = trimmed.strip_prefix('"')?;
-            let (nombre, _) = rest.split_once('"')?;
-            Some(nombre.to_ascii_lowercase())
-        })
+    let mut out = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while ok != 0 {
+        let pid = entry.th32ProcessID;
+        let mut ruta = crate::win::from_wide_nul(&entry.szExeFile);
+        if pid != 0 {
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !h.is_null() {
+                let mut buf = vec![0u16; 1024];
+                let mut len = buf.len() as u32;
+                let q = unsafe {
+                    QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+                };
+                if q != 0 && len > 0 {
+                    ruta = String::from_utf16_lossy(&buf[..len as usize]);
+                }
+                unsafe { CloseHandle(h) };
+            }
+        }
+        out.push((pid, ruta));
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    out
+}
+
+#[cfg(target_os = "windows")]
+pub fn enviar_wm_close(pids: &[u32]) -> usize {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+    struct Ctx<'a> {
+        pids: &'a [u32],
+        enviados: usize,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx<'_>) };
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if ctx.pids.contains(&pid) {
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+                ctx.enviados += 1;
+            }
+        }
+        1
+    }
+    let mut ctx = Ctx { pids, enviados: 0 };
+    unsafe { EnumWindows(Some(cb), (&mut ctx as *mut Ctx<'_>) as isize) };
+    ctx.enviados
+}
+
+#[cfg(target_os = "windows")]
+pub fn enfocar_ventanas_pids(pids: &[u32]) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
+    };
+    struct Ctx<'a> {
+        pids: &'a [u32],
+        encontrada: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx<'_>) };
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if ctx.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd) } != 0 {
+            if unsafe { IsIconic(hwnd) } != 0 {
+                unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            }
+            unsafe { SetForegroundWindow(hwnd) };
+            ctx.encontrada = true;
+            return 0;
+        }
+        1
+    }
+    let mut ctx = Ctx {
+        pids,
+        encontrada: false,
+    };
+    unsafe { EnumWindows(Some(cb), (&mut ctx as *mut Ctx<'_>) as isize) };
+    ctx.encontrada
+}
+
+#[cfg(target_os = "windows")]
+pub fn terminar_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    let ok = unsafe { TerminateProcess(h, 1) } != 0;
+    unsafe { CloseHandle(h) };
+    ok
+}
+
+#[cfg(target_os = "windows")]
+fn pids_tipo_win(esperado: TipoWin) -> Vec<u32> {
+    listar_procesos_windows()
+        .into_iter()
+        .filter_map(|(pid, exe)| (clasificar_proceso_windows(&exe) == esperado).then_some(pid))
         .collect()
 }
 
-#[cfg(windows)]
-fn taskkill_imagen(imagen: &str, forzar: bool) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new("taskkill");
-    if forzar {
-        cmd.arg("/F");
-    }
-    cmd.args(["/IM", imagen]).creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.output()?;
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn abierto(o: Objetivo) -> bool {
-    let ps = procesos_windows();
+#[cfg(target_os = "windows")]
+fn tipo_objetivo(o: Objetivo) -> TipoWin {
     match o {
-        Objetivo::Epic => ps.iter().any(|p| p == "epicgameslauncher.exe"),
-        Objetivo::Fortnite => ps.iter().any(|p| {
-            matches!(
-                p.as_str(),
-                "fortniteclient-win64-shipping.exe"
-                    | "fortniteclient-win64-shipping_eac.exe"
-                    | "fortniteclient-win64-shipping_eac_eos.exe"
-                    | "fortniteclient-win64-shipping_be.exe"
-                    | "fortnitelauncher.exe"
-                    | "fortnitebootstrapper.exe"
-            )
-        }),
+        Objetivo::Epic => TipoWin::Epic,
+        Objetivo::Fortnite => TipoWin::Fortnite,
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
+pub fn enfocar_ventana(o: Objetivo) -> bool {
+    let pids = pids_tipo_win(tipo_objetivo(o));
+    !pids.is_empty() && enfocar_ventanas_pids(&pids)
+}
+
+#[cfg(target_os = "windows")]
+pub fn abierto(o: Objetivo) -> bool {
+    !pids_tipo_win(tipo_objetivo(o)).is_empty()
+}
+
+#[cfg(target_os = "windows")]
 pub fn otro_juego() -> bool {
     false
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn juego() -> bool {
     abierto(Objetivo::Fortnite)
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn steam_abierto() -> bool {
-    procesos_windows()
-        .iter()
-        .any(|p| p == "steam.exe" || p == "steamwebhelper.exe")
+    !pids_tipo_win(TipoWin::Steam).is_empty()
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn steam_juego_abierto() -> bool {
     false
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn minecraft_abierto() -> bool {
-    procesos_windows()
-        .iter()
-        .any(|p| p == "prismlauncher.exe" || p == "multimc.exe")
+    !pids_tipo_win(TipoWin::Minecraft).is_empty()
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn minecraft_juego_abierto() -> bool {
-    procesos_windows()
-        .iter()
-        .any(|p| p == "javaw.exe")
+    !pids_tipo_win(TipoWin::MinecraftJuego).is_empty()
 }
 
-#[cfg(windows)]
-pub fn ventana_visible(_o: Objetivo) -> Option<bool> {
-    None
+#[cfg(target_os = "windows")]
+pub fn ventana_visible(o: Objetivo) -> Option<bool> {
+    Some(abierto(o))
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn pedir_cierre_ventanas(o: Objetivo) -> io::Result<usize> {
-    if !abierto(o) {
+    let pids = pids_tipo_win(tipo_objetivo(o));
+    if pids.is_empty() {
         return Ok(0);
     }
-    let img = match o {
-        Objetivo::Epic => "EpicGamesLauncher.exe",
-        Objetivo::Fortnite => "FortniteClient-Win64-Shipping.exe",
-    };
-    taskkill_imagen(img, false)?;
-    Ok(1)
+    Ok(enviar_wm_close(&pids))
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub fn pedir_cierre_epic() -> io::Result<()> {
-    taskkill_imagen("EpicGamesLauncher.exe", false)
-}
-
-#[cfg(windows)]
-pub fn pedir_cierre_steam() -> io::Result<()> {
-    taskkill_imagen("steam.exe", false)
-}
-
-#[cfg(windows)]
-pub fn pedir_cierre_minecraft() -> io::Result<()> {
-    let _ = taskkill_imagen("prismlauncher.exe", false);
-    let _ = taskkill_imagen("multimc.exe", false);
+    let _ = pedir_cierre_ventanas(Objetivo::Epic)?;
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
+pub fn pedir_cierre_steam() -> io::Result<()> {
+    let pids = pids_tipo_win(TipoWin::Steam);
+    let _ = enviar_wm_close(&pids);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn pedir_cierre_minecraft() -> io::Result<()> {
+    let pids = pids_tipo_win(TipoWin::Minecraft);
+    let _ = enviar_wm_close(&pids);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 pub fn cerrar(o: Objetivo) -> Result<String, String> {
     use crate::i18n::tf;
-    if !abierto(o) {
+    use std::time::{Duration, Instant};
+    let esperado = tipo_objetivo(o);
+    let pids = pids_tipo_win(esperado);
+    if pids.is_empty() {
         return Ok(tf("{} ya estaba cerrado.", &[o.nombre()]));
     }
-    let imgs: &[&str] = match o {
-        Objetivo::Epic => &["EpicGamesLauncher.exe"],
-        Objetivo::Fortnite => &[
-            "FortniteClient-Win64-Shipping.exe",
-            "FortniteClient-Win64-Shipping_EAC_EOS.exe",
-            "FortniteClient-Win64-Shipping_EAC.exe",
-            "FortniteClient-Win64-Shipping_BE.exe",
-            "FortniteLauncher.exe",
-        ],
-    };
-    for img in imgs {
-        let _ = taskkill_imagen(img, true);
+    let _ = enviar_wm_close(&pids);
+    let limite = Instant::now() + Duration::from_secs(5);
+    while !pids_tipo_win(esperado).is_empty() && Instant::now() < limite {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    for pid in pids_tipo_win(esperado) {
+        let _ = terminar_pid(pid);
+    }
+    let limite_kill = Instant::now() + Duration::from_secs(2);
+    while !pids_tipo_win(esperado).is_empty() && Instant::now() < limite_kill {
+        std::thread::sleep(Duration::from_millis(100));
     }
     if abierto(o) {
         Err(tf("{} sigue abierto.", &[o.nombre()]))
@@ -517,10 +637,111 @@ pub fn cerrar(o: Objetivo) -> Result<String, String> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn abierto(_o: Objetivo) -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn otro_juego() -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn juego() -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn steam_abierto() -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn steam_juego_abierto() -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn minecraft_abierto() -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn minecraft_juego_abierto() -> bool {
+    false
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn ventana_visible(_o: Objetivo) -> Option<bool> {
+    None
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn pedir_cierre_ventanas(_o: Objetivo) -> io::Result<usize> {
+    Ok(0)
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn pedir_cierre_epic() -> io::Result<()> {
+    Ok(())
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn pedir_cierre_steam() -> io::Result<()> {
+    Ok(())
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn pedir_cierre_minecraft() -> io::Result<()> {
+    Ok(())
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn cerrar(o: Objetivo) -> Result<String, String> {
+    Ok(crate::i18n::tf("{} ya estaba cerrado.", &[o.nombre()]))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn clasifica_procesos_windows_sin_mezclar_juegos() {
+        assert_eq!(
+            clasificar_proceso_windows(
+                r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"
+            ),
+            TipoWin::Epic
+        );
+        assert_eq!(
+            clasificar_proceso_windows(
+                r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe"
+            ),
+            TipoWin::Fortnite
+        );
+        assert_eq!(
+            clasificar_proceso_windows(
+                r"C:\Games\Fortnite\FortniteGame\Binaries\Win64\FortniteLauncher.exe"
+            ),
+            TipoWin::Fortnite
+        );
+        assert_eq!(
+            clasificar_proceso_windows(r"C:\Users\u\AppData\Local\Programs\heroic\Heroic.exe"),
+            TipoWin::Heroic
+        );
+        // Un juego dentro de Games\Heroic\ no debe clasificarse como Heroic ni como Epic.
+        assert_eq!(
+            clasificar_proceso_windows(r"C:\Games\Heroic\SomeGame\Game.exe"),
+            TipoWin::Ninguno
+        );
+        assert_eq!(
+            clasificar_proceso_windows(r"C:\Games\Heroic\legendary.exe"),
+            TipoWin::Ninguno
+        );
+        assert_eq!(
+            clasificar_proceso_windows(r"C:\Program Files (x86)\Steam\steam.exe"),
+            TipoWin::Steam
+        );
+        assert_eq!(
+            clasificar_proceso_windows(r"C:\Users\u\AppData\Local\Programs\PrismLauncher\prismlauncher.exe"),
+            TipoWin::Minecraft
+        );
+        assert_eq!(
+            clasificar_proceso_windows(r"C:\Program Files\Java\jdk\bin\javaw.exe"),
+            TipoWin::MinecraftJuego
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn solo_acepta_direcciones_estrictas() {
         assert!(direccion_valida("0x5ba87"));
@@ -529,6 +750,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn detecta_solo_objetivos() {
         assert_eq!(tipo("/usr/bin/EpicGamesLauncher", &[]), Tipo::Epic);
@@ -563,6 +785,7 @@ mod tests {
         assert_eq!(tipo("/bin/sh", &["-c", "prismlauncher"]), Tipo::Ninguno);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn senal_solo_al_proceso_de_prueba() {
         let mut uno = std::process::Command::new("sleep")

@@ -182,24 +182,23 @@ fn icono_steam(h: &Path, steam: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn es_imagen(p: &Path) -> bool {
-    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "svg"))
+    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "svg"))
 }
 
 fn bonito(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().replace(['-', '_', '.'], " ")).unwrap_or_default()
 }
 
-/// Imagen rasterizada (PNG) lista para egui. Los SVG se pasan a PNG del tamaño pedido y se guardan en caché.
+/// Imagen rasterizada (PNG) lista para egui. Los SVG se pasan a PNG en memoria con `resvg` y se guardan en caché.
 pub fn rasterizar(ruta: &Path, tam: u32) -> Option<PathBuf> {
-    if ruta.extension().is_some_and(|e| e == "svg") {
+    if ruta.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
         let n = ruta.file_stem()?.to_string_lossy().to_string();
         let d = crate::iconos::carpeta().join("iconos/cache");
         let _ = std::fs::create_dir_all(&d);
         let out = d.join(format!("{n}-{tam}.png"));
         if !out.exists() {
-            let ok = Command::new("rsvg-convert").args(["-w", &tam.to_string(), "-h", &tam.to_string(), "-o"]).arg(&out).arg(ruta)
-                .stderr(Stdio::null()).status().ok()?.success();
-            if !ok { return None; }
+            let bytes = std::fs::read(ruta).ok()?;
+            crate::iconos::rasterizar_svg_a_png(&bytes, tam, &out)?;
         }
         Some(out)
     } else {

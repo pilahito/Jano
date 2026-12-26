@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Jano
+GenericName=Gestor de cuentas de juegos
+Comment=Cambia de cuenta local de Epic Games, Heroic, Steam y Minecraft sin perder sesiones
+Exec=jano
+Icon=jano
+Terminal=false
+Categories=Game;Utility;
+Keywords=epic;heroic;steam;minecraft;prism;account;switcher;
+StartupWMClass=io.github.pilahito.Jano

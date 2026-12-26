@@ -23,42 +23,81 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 
-/// accounts.json del launcher instalado (Prism normal, Prism Flatpak o MultiMC).
+#[cfg(not(windows))]
+pub fn resolver_archivo_en(
+    env_override: Option<&std::path::Path>,
+    custom_ruta: &str,
+    xdg_data_home: Option<&std::path::Path>,
+    home: &std::path::Path,
+) -> Option<PathBuf> {
+    if let Some(p) = env_override {
+        if p.is_absolute() && p.is_file() { return Some(p.to_path_buf()); }
+    }
+    if !custom_ruta.trim().is_empty() {
+        let p = PathBuf::from(custom_ruta.trim());
+        if p.is_absolute() && p.is_file() { return Some(p); }
+    }
+    let data = xdg_data_home
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".local/share"));
+    [
+        data.join("PrismLauncher/accounts.json"),
+        data.join("multimc/accounts.json"),
+        data.join("MultiMC/accounts.json"),
+        home.join("MultiMC/accounts.json"),
+        home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/accounts.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn resolver_archivo_windows_en(
+    env_override: Option<&std::path::Path>,
+    custom_ruta: &str,
+    appdata: Option<&std::path::Path>,
+    local_appdata: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = env_override {
+        if p.is_absolute() && p.is_file() { return Some(p.to_path_buf()); }
+    }
+    if !custom_ruta.trim().is_empty() {
+        let p = PathBuf::from(custom_ruta.trim());
+        if p.is_absolute() && p.is_file() { return Some(p); }
+    }
+    let mut candidatos = Vec::new();
+    if let Some(ad) = appdata {
+        candidatos.push(ad.join("PrismLauncher/accounts.json"));
+        candidatos.push(ad.join("MultiMC/accounts.json"));
+    }
+    if let Some(local) = local_appdata {
+        candidatos.push(local.join("Programs/PrismLauncher/accounts.json"));
+        candidatos.push(local.join("Programs/MultiMC/accounts.json"));
+    }
+    candidatos.into_iter().find(|p| p.is_file())
+}
+
+/// accounts.json del launcher instalado (Prism normal, MultiMC o Prism Flatpak).
 pub fn archivo() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("JANO_MINECRAFT_ACCOUNTS").map(PathBuf::from) {
-        if p.is_absolute() && p.is_file() { return Some(p); }
-    }
+    let env_override = std::env::var_os("JANO_MINECRAFT_ACCOUNTS").map(PathBuf::from);
     let custom = crate::ajustes::cargar().multimc_ruta;
-    if !custom.trim().is_empty() {
-        let p = PathBuf::from(custom.trim());
-        if p.is_absolute() && p.is_file() { return Some(p); }
-    }
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
-        let mut candidatos = Vec::new();
-        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
-            candidatos.push(appdata.join("PrismLauncher\\accounts.json"));
-            candidatos.push(appdata.join("MultiMC\\accounts.json"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            candidatos.push(local.join("Programs\\PrismLauncher\\accounts.json"));
-        }
-        candidatos.into_iter().find(|p| p.is_file())
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        resolver_archivo_windows_en(
+            env_override.as_deref(),
+            &custom,
+            appdata.as_deref(),
+            local.as_deref(),
+        )
     }
     #[cfg(not(windows))]
     {
         let h = home();
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-            .filter(|p| p.is_absolute()).unwrap_or_else(|| h.join(".local/share"));
-        [
-            data.join("PrismLauncher/accounts.json"),
-            h.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/accounts.json"),
-            data.join("multimc/accounts.json"),
-            data.join("MultiMC/accounts.json"),
-            h.join("MultiMC/accounts.json"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        resolver_archivo_en(env_override.as_deref(), &custom, data.as_deref(), &h)
     }
 }
 
@@ -165,19 +204,26 @@ fn cerrar() -> Result<(), String> {
 
 pub fn abrir() {
     if let Some(c) = cmd_launcher() {
-        #[cfg(windows)]
-        let _ = Command::new(c).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+            let _ = Command::new(c)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
         let _ = Command::new("setsid").args(["-f"]).arg(c).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
 }
 
-/// Escribe accounts.json de forma segura: copia única la primera vez y reemplazo atómico.
+/// Escribe accounts.json de forma segura: respaldo `.bak` del último estado válido y reemplazo atómico (0600 en Unix).
 fn escribir(nuevo: &str) -> Result<(), String> {
     let p = archivo().ok_or("accounts.json")?;
-    let copia = p.with_extension("json.bak-jano");
-    if !copia.exists() { let _ = std::fs::copy(&p, &copia); }
-    crate::ajustes::escribir_atomico(&p, nuevo.as_bytes())
+    crate::ajustes::escribir_atomico_con_backup(&p, nuevo.as_bytes(), true)
 }
 
 pub fn cambiar(c: &CuentaMc) -> Result<String, String> {
@@ -248,5 +294,94 @@ mod pruebas {
         let c = leer(&quitar(EJEMPLO, "aaa").unwrap());
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].nombre, "Segunda");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn detecta_prism_nativo_custom_env_y_flatpak() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "jano-mc-paths-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let flatpak = home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/accounts.json");
+        let native = home.join(".local/share/PrismLauncher/accounts.json");
+        let custom = root.join("custom/accounts.json");
+        let env_p = root.join("env/accounts.json");
+
+        for p in [&flatpak, &native, &custom, &env_p] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, EJEMPLO).unwrap();
+        }
+
+        // Solo Flatpak existe -> lo detecta
+        let home_fp = root.join("home_fp");
+        let fp_only = home_fp.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/accounts.json");
+        std::fs::create_dir_all(fp_only.parent().unwrap()).unwrap();
+        std::fs::write(&fp_only, EJEMPLO).unwrap();
+        assert_eq!(resolver_archivo_en(None, "", None, &home_fp), Some(fp_only));
+
+        // Nativo gana a Flatpak
+        assert_eq!(resolver_archivo_en(None, "", None, &home), Some(native));
+        // Ruta custom gana a nativo
+        assert_eq!(
+            resolver_archivo_en(None, custom.to_str().unwrap(), None, &home),
+            Some(custom)
+        );
+        // Env gana a todo
+        assert_eq!(
+            resolver_archivo_en(Some(&env_p), "", None, &home),
+            Some(env_p.clone())
+        );
+
+        // Escritura atómica con backup `.bak`
+        let updated = marcar_activa(EJEMPLO, "bbb").unwrap();
+        crate::ajustes::escribir_atomico_con_backup(&env_p, updated.as_bytes(), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&env_p).unwrap(), updated);
+        assert_eq!(
+            std::fs::read_to_string(root.join("env/accounts.json.bak")).unwrap(),
+            EJEMPLO
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detecta_prism_windows_por_prioridad() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "jano-mc-win-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ad = root.join("appdata");
+        let local = root.join("local");
+        let prism = ad.join("PrismLauncher/accounts.json");
+        let multimc = ad.join("MultiMC/accounts.json");
+        let custom = root.join("custom/accounts.json");
+        let env_p = root.join("env/accounts.json");
+        for p in [&prism, &multimc, &custom, &env_p] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, EJEMPLO).unwrap();
+        }
+        assert_eq!(
+            resolver_archivo_windows_en(None, "", Some(&ad), Some(&local)),
+            Some(prism)
+        );
+        assert_eq!(
+            resolver_archivo_windows_en(None, custom.to_str().unwrap(), Some(&ad), Some(&local)),
+            Some(custom)
+        );
+        assert_eq!(
+            resolver_archivo_windows_en(Some(&env_p), "", Some(&ad), Some(&local)),
+            Some(env_p)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

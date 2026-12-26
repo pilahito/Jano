@@ -165,7 +165,41 @@ pub fn desde_gtk(ruta: &Path) -> Option<Paleta> {
     ))
 }
 
+/// Convierte un DWORD ABGR de Windows (`HKCU\...\DWM\AccentColor`) a `Color32`.
+#[cfg(any(target_os = "windows", test))]
+pub fn color_abgr_windows(val: u32) -> Color32 {
+    Color32::from_rgb((val & 0xFF) as u8, ((val >> 8) & 0xFF) as u8, ((val >> 16) & 0xFF) as u8)
+}
+
 /// Tema del sistema, si se encuentra.
+#[cfg(target_os = "windows")]
+pub fn del_sistema() -> Option<Paleta> {
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    let claro = crate::win::reg_read_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .map(|v| v != 0);
+    let mut p = match claro {
+        Some(true) => CLARA,
+        Some(false) => OSCURA,
+        None => return None,
+    };
+    if let Some(abgr) = crate::win::reg_read_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\DWM",
+        "AccentColor",
+    ) {
+        let a = color_abgr_windows(abgr);
+        p.acento = a;
+        p.boton = a;
+        p.boton_texto = if luz(a) > 0.55 { Color32::BLACK } else { Color32::WHITE };
+    }
+    Some(p)
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn del_sistema() -> Option<Paleta> {
     let a = archivos_sistema();
     std::fs::read_to_string(&a[0]).ok().and_then(|t| desde_material(&t))
@@ -228,5 +262,10 @@ mod pruebas {
     fn lee_material() {
         let p = desde_material(r##"{"background":"#fdf8ff","on_background":"#1b1b21","primary":"#4a5ba9","on_primary":"#ffffff"}"##).unwrap();
         assert!(!p.oscuro);
+    }
+
+    #[test]
+    fn convierte_acento_abgr_de_windows() {
+        assert_eq!(color_abgr_windows(0xFF_C0_80_40), Color32::from_rgb(0x40, 0x80, 0xC0));
     }
 }

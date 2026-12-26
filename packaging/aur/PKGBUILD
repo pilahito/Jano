@@ -1,0 +1,29 @@
+# Maintainer: pilahito
+pkgname=jano-bin
+pkgver=1.4.0
+pkgrel=1
+pkgdesc="Cambia de cuenta local de Epic Games, Heroic, Steam y Minecraft sin perder sesiones"
+arch=('x86_64')
+url="https://github.com/pilahito/Jano"
+license=('MIT')
+provides=('jano')
+conflicts=('jano')
+depends=('glibc' 'gcc-libs' 'libx11' 'libxkbcommon' 'wayland' 'mesa')
+optdepends=(
+  'org.freedesktop.secrets: almacenamiento cifrado en el llavero (Epic Games y Heroic)'
+  'xdg-desktop-portal: selector nativo de archivos e imágenes'
+  'heroic-games-launcher-bin: cambio de cuenta de Heroic Games Launcher'
+  'steam: cambio de cuenta de Steam'
+  'prismlauncher: cambio de cuenta de Minecraft'
+  'p7zip: extracción opcional del icono de Fortnite'
+  'noto-fonts-cjk: tipografías para idioma chino'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/pilahito/Jano/releases/download/v${pkgver}/jano-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/jano" "${pkgdir}/usr/bin/jano"
+  install -Dm644 "${srcdir}/jano.desktop" "${pkgdir}/usr/share/applications/jano.desktop"
+  install -Dm644 "${srcdir}/jano.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/jano.png"
+  install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

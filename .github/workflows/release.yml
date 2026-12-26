@@ -1,70 +1,122 @@
 name: Release
 
-# Al subir una etiqueta vX.Y.Z se compila Jano para Linux y Windows con sus sumas SHA-256,
-# que es lo que usa el actualizador de la app.
+# Al subir una etiqueta vX.Y.Z (o lanzar manualmente) se compila Jano para Linux (ubuntu-22.04)
+# y Windows (windows-latest) con sus sumas SHA-256 alineadas con `src/actualizar.rs`.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Dependencias de Linux
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Dependencias de compilación de Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Instalar toolchain de Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Pruebas
         run: cargo test --locked
+
       - name: Compilar
         run: cargo build --release --locked
-      - name: Preparar archivos
+
+      - name: Preparar artefactos y sumas SHA-256
         run: |
-          cp target/release/jano jano-linux-x86_64
-          sha256sum jano-linux-x86_64 | cut -d' ' -f1 > jano-linux-x86_64.sha256
+          strip target/release/jano
+          mkdir -p dist pkg
+          cp target/release/jano dist/jano-linux-x86_64
+          cp target/release/jano pkg/jano
+          cp assets/jano.desktop pkg/jano.desktop
+          cp assets/icono.png pkg/jano.png
+          cp LICENSE pkg/LICENSE
+          tar -C pkg -czf dist/jano-linux-x86_64.tar.gz jano jano.desktop jano.png LICENSE
+          (
+            cd dist
+            sha256sum jano-linux-x86_64 > jano-linux-x86_64.sha256
+            sha256sum jano-linux-x86_64.tar.gz > jano-linux-x86_64.tar.gz.sha256
+          )
+
       - uses: actions/upload-artifact@v4
         with:
           name: linux-bin
           path: |
-            jano-linux-x86_64
-            jano-linux-x86_64.sha256
+            dist/jano-linux-x86_64
+            dist/jano-linux-x86_64.sha256
+            dist/jano-linux-x86_64.tar.gz
+            dist/jano-linux-x86_64.tar.gz.sha256
 
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Instalar toolchain de Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Pruebas
         run: cargo test --locked
+
       - name: Compilar
         run: cargo build --release --locked
-      - name: Preparar archivos
+
+      - name: Preparar artefactos y sumas SHA-256
         shell: pwsh
         run: |
-          Copy-Item target/release/jano.exe jano-windows-x86_64.exe
-          (Get-FileHash jano-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower() | Out-File -NoNewline -Encoding ascii jano-windows-x86_64.exe.sha256
+          New-Item -ItemType Directory -Force -Path dist, pkg | Out-Null
+          Copy-Item target/release/jano.exe dist/jano-windows-x86_64.exe
+          Copy-Item target/release/jano.exe pkg/jano.exe
+          Copy-Item LICENSE pkg/LICENSE
+          Compress-Archive -Path pkg/jano.exe, pkg/LICENSE -DestinationPath dist/jano-windows-x86_64.zip -Force
+          $hashExe = (Get-FileHash dist/jano-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
+          "$hashExe  jano-windows-x86_64.exe" | Out-File -NoNewline -Encoding ascii dist/jano-windows-x86_64.exe.sha256
+          $hashZip = (Get-FileHash dist/jano-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hashZip  jano-windows-x86_64.zip" | Out-File -NoNewline -Encoding ascii dist/jano-windows-x86_64.zip.sha256
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-bin
           path: |
-            jano-windows-x86_64.exe
-            jano-windows-x86_64.exe.sha256
+            dist/jano-windows-x86_64.exe
+            dist/jano-windows-x86_64.exe.sha256
+            dist/jano-windows-x86_64.zip
+            dist/jano-windows-x86_64.zip.sha256
 
   publicar:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [linux, windows]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
+          path: release-assets
           merge-multiple: true
+
       - name: Publicar release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ -f RELEASE_NOTES.md ]; then
-            gh release create "$GITHUB_REF_NAME" jano-linux-x86_64 jano-linux-x86_64.sha256 jano-windows-x86_64.exe jano-windows-x86_64.exe.sha256 --title "Jano $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
-          else
-            gh release create "$GITHUB_REF_NAME" jano-linux-x86_64 jano-linux-x86_64.sha256 jano-windows-x86_64.exe jano-windows-x86_64.exe.sha256 --title "Jano $GITHUB_REF_NAME" --generate-notes
-          fi
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/jano-linux-x86_64
+            release-assets/jano-linux-x86_64.sha256
+            release-assets/jano-linux-x86_64.tar.gz
+            release-assets/jano-linux-x86_64.tar.gz.sha256
+            release-assets/jano-windows-x86_64.exe
+            release-assets/jano-windows-x86_64.exe.sha256
+            release-assets/jano-windows-x86_64.zip
+            release-assets/jano-windows-x86_64.zip.sha256

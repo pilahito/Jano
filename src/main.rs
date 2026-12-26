@@ -1,12 +1,17 @@
-//! Jano — cambia de cuenta de Epic Games, Steam y Minecraft sin cerrar sesión.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+//! Jano — cambia de cuenta de Epic Games, Heroic, Steam y Minecraft sin cerrar sesión.
 //! Interfaz al estilo de TcNo Account Switcher: cuadrícula de cuentas, doble clic para entrar.
-//! Uso: jano              -> ventana
-//!      jano lista        -> cuentas de Epic guardadas en la terminal
-//!      jano cambiar N    -> cambia a la cuenta de Epic N
+//! Uso: jano                                              -> ventana
+//!      jano list [--platform ...] [--json]                 -> lista cuentas
+//!      jano switch <plataforma> <cuenta> [--launch] [--game APP] [--json]
+//!      jano status [--json]                                -> cuenta activa por plataforma
+//!      Legacy: jano lista | cambiar N | heroic lista | heroic cambiar N | heroic abrir [APP]
 mod actualizar;
 mod ajustes;
+mod cli;
 mod cuentas;
 mod galeria;
+mod heroic;
 mod i18n;
 mod iconos;
 mod kaspersky;
@@ -16,6 +21,8 @@ mod steam;
 mod procesos;
 mod tema;
 mod vdf;
+#[cfg(target_os = "windows")]
+mod win;
 
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
 use i18n::{t, tf};
@@ -35,11 +42,17 @@ enum Plataforma {
     Epic,
     Steam,
     Minecraft,
+    Heroic,
 }
 
 impl Plataforma {
     fn nombre(self) -> &'static str {
-        match self { Plataforma::Epic => "Epic Games", Plataforma::Steam => "Steam", Plataforma::Minecraft => "Minecraft" }
+        match self {
+            Plataforma::Epic => "Epic Games",
+            Plataforma::Steam => "Steam",
+            Plataforma::Minecraft => "Minecraft",
+            Plataforma::Heroic => "Heroic",
+        }
     }
     /// Color del punto de cada plataforma en el selector (sin logotipos de marca).
     fn color(self) -> Color32 {
@@ -47,23 +60,35 @@ impl Plataforma {
             Plataforma::Epic => Color32::from_rgb(200, 205, 215),
             Plataforma::Steam => Color32::from_rgb(102, 192, 244),
             Plataforma::Minecraft => Color32::from_rgb(98, 180, 76),
+            Plataforma::Heroic => Color32::from_rgb(156, 114, 244),
         }
     }
-    const TODAS: [Plataforma; 3] = [Plataforma::Epic, Plataforma::Steam, Plataforma::Minecraft];
+    const TODAS: [Plataforma; 4] = [
+        Plataforma::Epic,
+        Plataforma::Steam,
+        Plataforma::Minecraft,
+        Plataforma::Heroic,
+    ];
 
     fn clave(self) -> &'static str {
-        match self { Plataforma::Epic => "epic", Plataforma::Steam => "steam", Plataforma::Minecraft => "minecraft" }
+        match self {
+            Plataforma::Epic => "epic",
+            Plataforma::Steam => "steam",
+            Plataforma::Minecraft => "minecraft",
+            Plataforma::Heroic => "heroic",
+        }
     }
 }
 
 struct Cuenta {
-    /// Clave para iconos y alias (Epic: el nombre guardado; Steam: "steam:<id>").
+    /// Clave para iconos y alias (Epic: el nombre guardado; Steam: "steam:<id>"; Minecraft: "mc:<id>"; Heroic: "heroic:<nombre>").
     clave: String,
     nombre: String,
     activa: bool,
     estado: String,
     steam: Option<steam::CuentaSteam>,
     mc: Option<minecraft::CuentaMc>,
+    heroic: Option<heroic::HeroicAccount>,
 }
 
 /// Colores para el acento de la app y el avatar de cada cuenta.
@@ -89,7 +114,8 @@ enum Dialogo {
     Renombrar { clave: String, nuevo: String },
     Borrar(String),
     ForzarCierre(procesos::Objetivo),
-    CambiarCerrandoFortnite { clave: String, nombre: String },
+    ForzarCierreHeroic,
+    CambiarCerrandoFortnite { clave: String, nombre: String, abrir_heroic: bool },
     Galeria { cuenta: String, buscar: String },
     Anadir(String),
     Ajustes,
@@ -191,7 +217,12 @@ impl App {
         let aj = ajustes::cargar();
         i18n::poner(&aj.idioma);
         tema::aplicar(&cc.egui_ctx, &aj.tema, &aj.acento);
-        let plataforma = match aj.plataforma.as_str() { "steam" => Plataforma::Steam, "minecraft" => Plataforma::Minecraft, _ => Plataforma::Epic };
+        let plataforma = match aj.plataforma.as_str() {
+            "steam" => Plataforma::Steam,
+            "minecraft" => Plataforma::Minecraft,
+            "heroic" => Plataforma::Heroic,
+            _ => Plataforma::Epic,
+        };
         let mut a = Self {
             plataforma, cuentas: vec![], juego: false, launcher: false, seleccion: None, aviso: None, tarea: None,
             dialogo: Dialogo::Ninguno, ajustes: aj, alias: HashMap::new(), iconos: iconos::cargar(), texturas: HashMap::new(),
@@ -230,7 +261,7 @@ impl App {
                     let info = cuentas::sesion_de(&n).map(|s| cuentas::info(&s)).unwrap_or(cuentas::Info { cuenta_id: String::new(), caduca: None });
                     let es = !info.cuenta_id.is_empty() && info.cuenta_id == activa;
                     Cuenta {
-                        clave: n.clone(), nombre: n, activa: es, steam: None, mc: None,
+                        clave: n.clone(), nombre: n, activa: es, steam: None, mc: None, heroic: None,
                         estado: info.caduca.map(|d| tf("válida hasta {}", &[&d])).unwrap_or_else(|| t("se renueva al usarla")),
                     }
                 }).collect();
@@ -244,7 +275,7 @@ impl App {
                     Cuenta {
                         nombre: self.alias.get(&clave).cloned().unwrap_or_else(|| if s.persona.is_empty() { s.cuenta.clone() } else { s.persona.clone() }),
                         activa: !activa.is_empty() && activa.eq_ignore_ascii_case(&s.cuenta),
-                        estado: s.cuenta.clone(), clave, steam: Some(s), mc: None,
+                        estado: s.cuenta.clone(), clave, steam: Some(s), mc: None, heroic: None,
                     }
                 }).collect();
                 self.juego = steam::juego_abierto();
@@ -257,11 +288,33 @@ impl App {
                         nombre: self.alias.get(&clave).cloned().unwrap_or_else(|| m.nombre.clone()),
                         activa: m.activa,
                         estado: if m.tipo == "MSA" { "Microsoft".into() } else { m.tipo.clone() },
-                        clave, steam: None, mc: Some(m),
+                        clave, steam: None, mc: Some(m), heroic: None,
                     }
                 }).collect();
                 self.juego = minecraft::juego_abierto();
                 self.launcher = minecraft::abierto();
+            }
+            Plataforma::Heroic => {
+                let mgr = heroic::HeroicManager::new();
+                self.cuentas = mgr.list_accounts().into_iter().map(|h| {
+                    let clave = format!("heroic:{}", h.name);
+                    let estado = if h.display_name.is_empty() || h.display_name == h.name {
+                        h.account_id.chars().take(8).collect::<String>()
+                    } else {
+                        h.display_name.clone()
+                    };
+                    Cuenta {
+                        nombre: h.name.clone(),
+                        activa: h.active,
+                        estado,
+                        clave,
+                        steam: None,
+                        mc: None,
+                        heroic: Some(h),
+                    }
+                }).collect();
+                self.juego = mgr.is_game_running();
+                self.launcher = mgr.is_running();
             }
         }
         // Favoritas primero (el orden entre ellas se mantiene).
@@ -411,14 +464,45 @@ impl App {
 
     fn aviso_juego(&self) -> String {
         match self.plataforma {
-            Plataforma::Epic => t("Cierra Fortnite (o el juego de Epic) antes de cambiar de cuenta."),
+            Plataforma::Epic | Plataforma::Heroic => t("Cierra Fortnite (o el juego de Epic) antes de cambiar de cuenta."),
             Plataforma::Steam => t("Cierra el juego de Steam antes de cambiar de cuenta."),
             Plataforma::Minecraft => t("Cierra Minecraft antes de cambiar de cuenta."),
         }
     }
 
+    fn entrar_heroic(&mut self, ctx: &egui::Context, clave: String, abrir_despues: bool) {
+        if self.tarea.is_some() { return; }
+        let Some(h) = self.cuenta(&clave).and_then(|x| x.heroic.clone()) else { return; };
+        if h.active {
+            self.aviso = Some((true, t("Esta cuenta ya está en uso.")));
+            return;
+        }
+        if procesos::otro_juego() {
+            self.aviso = Some((false, t("Cierra el otro juego de Epic antes de cambiar de cuenta.")));
+            return;
+        }
+        if procesos::abierto(procesos::Objetivo::Fortnite) {
+            let nombre = h.name.clone();
+            self.dialogo = Dialogo::CambiarCerrandoFortnite { clave, nombre, abrir_heroic: abrir_despues };
+            return;
+        }
+        let nombre = h.name;
+        self.en_fondo(ctx, move || {
+            let mgr = heroic::HeroicManager::new();
+            if abrir_despues {
+                mgr.switch_and_launch(&nombre, false)
+            } else {
+                mgr.switch_account(&nombre, false)
+            }
+        });
+    }
+
     fn entrar(&mut self, ctx: &egui::Context, clave: String) {
         if self.tarea.is_some() { return; }
+        if self.plataforma == Plataforma::Heroic {
+            self.entrar_heroic(ctx, clave, true);
+            return;
+        }
         if self.plataforma == Plataforma::Epic {
             if self.cuenta(&clave).is_some_and(|c|c.activa) {
                 self.aviso=Some((true,t("Esta cuenta ya está en uso.")));
@@ -427,7 +511,7 @@ impl App {
             if procesos::otro_juego() { self.aviso=Some((false,t("Cierra el otro juego de Epic antes de cambiar de cuenta."))); return; }
             if procesos::abierto(procesos::Objetivo::Fortnite) {
                 let nombre=self.cuenta(&clave).map_or_else(||clave.clone(),|c|c.nombre.clone());
-                self.dialogo=Dialogo::CambiarCerrandoFortnite{clave,nombre};
+                self.dialogo=Dialogo::CambiarCerrandoFortnite{clave,nombre,abrir_heroic:false};
                 return;
             }
         } else if self.juego { self.aviso = Some((false, self.aviso_juego())); return; }
@@ -476,7 +560,7 @@ impl App {
         let mut nombre = x.nombre.clone();
         if nombre.chars().count() > 16 { nombre = nombre.chars().take(15).collect::<String>() + "…"; }
         p.text(egui::pos2(rect.center().x, rect.top() + 122.0 * e), Align2::CENTER_CENTER, nombre, FontId::proportional((15.0 * e).max(12.0)), p_.texto);
-        let (txt, color) = if x.activa { (t(if self.plataforma == Plataforma::Epic {"Elegida en este PC"}else{"En uso ahora"}), p_.ok) } else { (x.estado.clone(), p_.tenue) };
+        let (txt, color) = if x.activa { (t(if matches!(self.plataforma, Plataforma::Epic | Plataforma::Heroic) {"Elegida en este PC"}else{"En uso ahora"}), p_.ok) } else { (x.estado.clone(), p_.tenue) };
         if x.activa { p.circle_filled(egui::pos2(rect.right() - 16.0 * e, rect.top() + 16.0 * e), 6.0, p_.ok); }
         if self.ajustes.favoritas.contains(&x.clave) { estrella(p, egui::pos2(rect.left() + 17.0 * e, rect.top() + 17.0 * e), 8.0, p_.aviso); }
         p.text(egui::pos2(rect.center().x, rect.top() + 148.0 * e), Align2::CENTER_CENTER, txt, FontId::proportional((11.5 * e).max(10.0)), color);
@@ -612,29 +696,11 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut ruta).hint_text("export.txt / bitwarden.csv / bitwarden.json").desired_width(340.0));
                     if ui.button("Elegir…").clicked() {
-                        #[cfg(windows)]
-                        let elegido = {
-                            use std::os::windows::process::CommandExt;
-                            let ps = "Add-Type -AssemblyName System.Windows.Forms; \
-                                $f = New-Object System.Windows.Forms.OpenFileDialog; \
-                                $f.Title = 'Elegir exportación de Kaspersky o Bitwarden'; \
-                                $f.Filter = 'Exportaciones (*.txt;*.csv;*.json)|*.txt;*.csv;*.json'; \
-                                if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }";
-                            std::process::Command::new("powershell")
-                                .args(["-NoProfile", "-Command", ps])
-                                .creation_flags(0x0800_0000)
-                                .output()
-                                .ok()
-                                .filter(|o| o.status.success())
-                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        };
-                        #[cfg(not(windows))]
-                        let elegido = std::process::Command::new("zenity")
-                            .args(["--file-selection", "--title=Elegir exportación de Kaspersky o Bitwarden", "--file-filter=Exportaciones | *.txt *.csv *.json"])
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                        let elegido = rfd::FileDialog::new()
+                            .set_title("Elegir exportación de Kaspersky o Bitwarden")
+                            .add_filter("Exportaciones", &["txt", "csv", "json"])
+                            .pick_file()
+                            .map(|p| p.display().to_string());
                         if let Some(p) = elegido.filter(|s| !s.is_empty()) {
                             ruta = p;
                         }
@@ -756,6 +822,14 @@ impl eframe::App for App {
                 if antes && !self.juego && self.aviso.as_ref().is_some_and(|(_, texto)| *texto == self.aviso_juego()) {
                     self.aviso = None;
                 }
+            } else if self.plataforma == Plataforma::Heroic && self.tarea.is_none() {
+                let antes = self.juego;
+                let mgr = heroic::HeroicManager::new();
+                self.juego = mgr.is_game_running();
+                self.launcher = mgr.is_running();
+                if antes && !self.juego && self.aviso.as_ref().is_some_and(|(_, texto)| *texto == self.aviso_juego()) {
+                    self.aviso = None;
+                }
             }
             if self.ajustes.tema == "sistema" {
                 let h = tema::huella();
@@ -771,7 +845,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Jano").size(22.0).strong());
-                    ui.label(RichText::new(t(if self.plataforma==Plataforma::Epic {"Cambia la cuenta de este PC"} else {"Cambia de cuenta sin cerrar sesión"})).size(12.5).color(p_.tenue));
+                    ui.label(RichText::new(t(if matches!(self.plataforma, Plataforma::Epic | Plataforma::Heroic) {"Cambia la cuenta de este PC"} else {"Cambia de cuenta sin cerrar sesión"})).size(12.5).color(p_.tenue));
                 });
                 ui.add_space(18.0);
                 // Selector de plataforma: cápsula segmentada; si no cabe, desplegable.
@@ -832,7 +906,9 @@ impl eframe::App for App {
             if let Some(v) = self.version_nueva.clone() {
                 ui.horizontal(|ui| {
                     estado(ui, p_.acento, &tf("Hay una versión nueva: {}", &[&v.etiqueta]));
-                    if ui.add_enabled(!ocupado, egui::Button::new(t("Instalar"))).clicked() {
+                    if actualizar::es_instalacion_sistema() {
+                        ui.label(RichText::new(t("Actualízala con tu gestor de paquetes")).size(12.0).color(p_.tenue));
+                    } else if ui.add_enabled(!ocupado, egui::Button::new(t("Instalar"))).clicked() {
                         let v2 = v.clone();
                         self.en_fondo(ctx, move || actualizar::instalar(&v2));
                         self.aviso = Some((true, t("Descargando actualización…")));
@@ -859,6 +935,15 @@ impl eframe::App for App {
                         BotonEpic::Cambiar=>(true,tf("Cambiar a «{}»",&[nombre]),t("Cierra Epic Games y lo vuelve a abrir con la cuenta elegida.")),
                         BotonEpic::CerrarYCambiar=>(true,tf("Cerrar y cambiar a «{}»",&[nombre]),t("Si Fortnite está abierto, te pedirá confirmación antes de cerrar la partida.")),
                     }
+                } else if self.plataforma==Plataforma::Heroic {
+                    let nombre=cuenta.map_or("",|x|x.nombre.as_str());
+                    match boton_epic(ocupado,cuenta.map(|x|x.activa),self.juego) {
+                        BotonEpic::Espera=>(false,t("Espera un momento…"),String::new()),
+                        BotonEpic::Elegir=>(false,t("Elige una cuenta arriba"),String::new()),
+                        BotonEpic::EnUso=>(false,t("Ya estás en esta cuenta"),String::new()),
+                        BotonEpic::Cambiar=>(true,tf("Cambiar a «{}»",&[nombre]),t("Cambia la sesión en Heroic sin abrirlo.")),
+                        BotonEpic::CerrarYCambiar=>(true,tf("Cerrar y cambiar a «{}»",&[nombre]),t("Si Fortnite está abierto, te pedirá confirmación antes de cerrar la partida.")),
+                    }
                 } else {
                     let texto=cuenta.map_or_else(||t("Elige una cuenta arriba"),|x|tf("Entrar como «{}»",&[&x.nombre]));
                     (cuenta.is_some()&&!ocupado&&!self.juego,texto,String::new())
@@ -866,7 +951,15 @@ impl eframe::App for App {
                 let ancho=ui.available_width().clamp(0.,260.);
                 let mut respuesta=ui.add_enabled(puede,boton_principal(texto).min_size(Vec2::new(ancho,42.)));
                 if !ayuda.is_empty(){respuesta=respuesta.on_hover_text(ayuda);}
-                if respuesta.clicked(){if let Some(n)=sel{self.entrar(ctx,n);}}
+                if respuesta.clicked(){
+                    if let Some(n)=sel.clone(){
+                        if self.plataforma==Plataforma::Heroic {
+                            self.entrar_heroic(ctx, n, false);
+                        } else {
+                            self.entrar(ctx, n);
+                        }
+                    }
+                }
                 if self.plataforma==Plataforma::Epic {
                     if ui.add_enabled(!ocupado,egui::Button::new(t("Guardar la cuenta actual")).min_size(Vec2::new(0.,42.))).clicked(){
                         self.dialogo=Dialogo::Guardar(String::new());
@@ -890,6 +983,27 @@ impl eframe::App for App {
                             }
                         });
                     });
+                } else if self.plataforma==Plataforma::Heroic {
+                    let abrir_resp = ui.add_enabled(puede, egui::Button::new(t("Cambiar y abrir Heroic")).min_size(Vec2::new(0.,42.)))
+                        .on_hover_text(t("Cambia la cuenta de Heroic y lo abre al momento."));
+                    if abrir_resp.clicked() {
+                        if let Some(n) = sel {
+                            self.entrar_heroic(ctx, n, true);
+                        }
+                    }
+                    if ui.add_enabled(!ocupado,egui::Button::new(t("Guardar la cuenta actual")).min_size(Vec2::new(0.,42.))).clicked(){
+                        self.dialogo=Dialogo::Guardar(String::new());
+                    }
+                    ui.add_enabled_ui(!ocupado,|ui|{
+                        if ui.button(t("Mostrar Heroic")).clicked(){
+                            self.en_fondo(ctx, || heroic::HeroicManager::new().launch(None));
+                            self.aviso=Some((true,t("Abriendo Heroic Games Launcher…")));
+                        }
+                        ui.menu_button(t("Opciones de cierre"),|ui|{
+                            if ui.button(t("Forzar cierre de Heroic")).clicked(){self.dialogo=Dialogo::ForzarCierreHeroic;ui.close_menu();}
+                            if ui.button(t("Forzar cierre de Fortnite")).clicked(){self.dialogo=Dialogo::ForzarCierre(procesos::Objetivo::Fortnite);ui.close_menu();}
+                        });
+                    });
                 }
                 if ocupado { ui.spinner(); }
             });
@@ -898,6 +1012,7 @@ impl eframe::App for App {
                 Plataforma::Epic => t("El cambio es local. Jano no comprueba el estado en línea ni cierra sesiones en otros dispositivos."),
                 Plataforma::Steam => t("Doble clic para entrar · clic derecho: más opciones · Steam guarda las sesiones; Jano no ve contraseñas"),
                 Plataforma::Minecraft => t("Doble clic para entrar · clic derecho: más opciones · el launcher guarda las sesiones; Jano no ve tokens"),
+                Plataforma::Heroic => t("Doble clic para entrar · clic derecho: más opciones · sesiones cifradas en tu llavero (aisladas de Epic)"),
             };
             ui.label(RichText::new(pie).size(11.0).color(p_.tenue));
         });
@@ -911,12 +1026,16 @@ impl eframe::App for App {
         let mut accion_color: Option<(String, String)> = None;
         egui::CentralPanel::default().frame(egui::Frame::none().fill(p_.fondo).inner_margin(18.0)).show(ctx, |ui| {
             if self.juego {
-                let txt = match self.plataforma { Plataforma::Epic => t("Fortnite está abierto"), Plataforma::Steam => t("Hay un juego de Steam abierto"), Plataforma::Minecraft => t("Hay una partida de Minecraft abierta") };
+                let txt = match self.plataforma {
+                    Plataforma::Epic | Plataforma::Heroic => t("Fortnite está abierto"),
+                    Plataforma::Steam => t("Hay un juego de Steam abierto"),
+                    Plataforma::Minecraft => t("Hay una partida de Minecraft abierta"),
+                };
                 egui::Frame::none().fill(p_.aviso.gamma_multiply(0.18)).stroke(Stroke::new(1.0_f32, p_.aviso)).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         estado(ui, p_.aviso, &txt);
-                        ui.label(RichText::new(t(if self.plataforma==Plataforma::Epic {"· al cambiar de cuenta podrás confirmar el cierre"} else {"· ciérralo para poder cambiar de cuenta"})).size(13.0));
+                        ui.label(RichText::new(t(if matches!(self.plataforma, Plataforma::Epic | Plataforma::Heroic) {"· al cambiar de cuenta podrás confirmar el cierre"} else {"· ciérralo para poder cambiar de cuenta"})).size(13.0));
                     });
                 });
                 ui.add_space(12.0);
@@ -931,6 +1050,11 @@ impl eframe::App for App {
                 ui.vertical_centered(|ui| { ui.label(RichText::new(t("Minecraft no está instalado en este PC (Prism Launcher o MultiMC)")).size(19.0).strong()); });
                 return;
             }
+            if self.plataforma == Plataforma::Heroic && !heroic::HeroicManager::new().is_installed() {
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| { ui.label(RichText::new(t("Heroic Games Launcher no está instalado en este PC")).size(19.0).strong()); });
+                return;
+            }
             if self.cuentas.is_empty() {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
@@ -940,7 +1064,7 @@ impl eframe::App for App {
                     ui.label(RichText::new(t("En cuanto entres, la cuenta se guarda aquí.")).color(p_.tenue));
                     ui.add_space(14.0);
                     if ui.add_enabled(!ocupado && !self.juego, boton_principal(t("Iniciar sesión")).min_size(Vec2::new(300.0, 40.0))).clicked() { anadir = true; }
-                    if self.plataforma == Plataforma::Epic {
+                    if matches!(self.plataforma, Plataforma::Epic | Plataforma::Heroic) {
                         ui.add_space(6.0);
                         if ui.add_enabled(!ocupado, egui::Button::new(t("Guardar la cuenta que tengo abierta")).min_size(Vec2::new(300.0, 34.0))).clicked() {
                             self.dialogo = Dialogo::Guardar(String::new());
@@ -967,6 +1091,7 @@ impl eframe::App for App {
                         let es_steam = self.plataforma == Plataforma::Steam;
                         let es_epic = self.plataforma == Plataforma::Epic;
                         let es_mc = self.plataforma == Plataforma::Minecraft;
+                        let es_heroic = self.plataforma == Plataforma::Heroic;
                         let es_fav = self.ajustes.favoritas.contains(clave);
                         let nombre = self.cuentas[i].nombre.clone();
                         resp.context_menu(|ui| {
@@ -1002,6 +1127,18 @@ impl eframe::App for App {
                                 });
                                 ui.close_menu();
                             }
+                            if es_heroic && ui.button(t("Guardar aquí la sesión actual")).clicked() {
+                                let name = clave.strip_prefix("heroic:").unwrap_or(clave);
+                                let mgr = heroic::HeroicManager::new();
+                                self.aviso = Some(match mgr.current_raw_session() {
+                                    Some(s) => match mgr.save_session(name, &s) {
+                                        Ok(_) => (true, tf("Sesión actual guardada en «{}».", &[name])),
+                                        Err(e) => (false, e),
+                                    },
+                                    None => (false, t("No hay ninguna sesión de Heroic iniciada.")),
+                                });
+                                ui.close_menu();
+                            }
                             ui.separator();
                             let borrar = if es_steam { t("Quitar de Steam…") } else if es_mc { t("Quitar del launcher…") } else { t("Borrar copia…") };
                             if ui.button(RichText::new(borrar).color(c().peligro)).clicked() { self.dialogo = Dialogo::Borrar(clave.clone()); ui.close_menu(); }
@@ -1027,7 +1164,7 @@ impl eframe::App for App {
         if anadir && !ocupado {
             if self.juego { self.aviso = Some((false, self.aviso_juego())); }
             else {
-                let sugerido = if self.plataforma == Plataforma::Epic { tf("Cuenta {}", &[&(self.cuentas.len() + 1).to_string()]) } else { String::new() };
+                let sugerido = if matches!(self.plataforma, Plataforma::Epic | Plataforma::Heroic) { tf("Cuenta {}", &[&(self.cuentas.len() + 1).to_string()]) } else { String::new() };
                 self.dialogo = Dialogo::Anadir(sugerido);
             }
         }
@@ -1042,6 +1179,7 @@ impl eframe::App for App {
                     Plataforma::Epic => t("Puede tardar unos segundos en abrirse. Si te pide un código de verificación, ponlo allí."),
                     Plataforma::Steam => t("Marca «Recordarme» al entrar para que Steam guarde la sesión."),
                     Plataforma::Minecraft => t("Añade la cuenta en el launcher: Cuentas → Añadir Microsoft. Se guardará aquí sola."),
+                    Plataforma::Heroic => t("Inicia sesión en Heroic. Se guardará automáticamente y si cancelas se restaurará la cuenta previa."),
                 };
                 ui.label(RichText::new(ayuda).size(12.0).color(c().tenue));
                 ui.add_space(4.0);
@@ -1063,11 +1201,18 @@ impl eframe::App for App {
         let plataforma = self.plataforma;
         match &mut self.dialogo {
             Dialogo::Ninguno | Dialogo::Galeria { .. } | Dialogo::Ajustes | Dialogo::Kaspersky { .. } => {}
-            Dialogo::CambiarCerrandoFortnite { clave, nombre } => {
+            Dialogo::CambiarCerrandoFortnite { clave, nombre, abrir_heroic } => {
+                let es_heroic = clave.starts_with("heroic:");
+                let abrir_despues = *abrir_heroic;
                 let mut confirmar=false;
                 egui::Window::new(t("Cerrar Fortnite y cambiar de cuenta")).collapsible(false).resizable(false)
                     .anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                        ui.label(tf("Jano cerrará Fortnite y Epic Games para abrir «{}».",&[nombre]));
+                        let msg = if es_heroic {
+                            tf("Jano cerrará Fortnite y Heroic para abrir «{}».", &[nombre])
+                        } else {
+                            tf("Jano cerrará Fortnite y Epic Games para abrir «{}».", &[nombre])
+                        };
+                        ui.label(msg);
                         ui.label(t("Si estás en una partida, saldrás de ella."));
                         ui.horizontal(|ui|{
                             if ui.button(t("Cancelar")).clicked(){cerrar=true;}
@@ -1077,8 +1222,36 @@ impl eframe::App for App {
                 if confirmar{
                     let clave=clave.clone();
                     cerrar=true;
-                    self.en_fondo(ctx,move||cuentas::cambiar_con_cierre(&clave,true));
+                    if let Some(name) = clave.strip_prefix("heroic:") {
+                        let name = name.to_string();
+                        self.en_fondo(ctx, move || {
+                            let mgr = heroic::HeroicManager::new();
+                            if abrir_despues {
+                                mgr.switch_and_launch(&name, true)
+                            } else {
+                                mgr.switch_account(&name, true)
+                            }
+                        });
+                    } else {
+                        self.en_fondo(ctx,move||cuentas::cambiar_con_cierre(&clave,true));
+                    }
                     self.aviso=Some((true,t("Cerrando Fortnite antes del cambio…")));
+                }
+            }
+            Dialogo::ForzarCierreHeroic => {
+                let mut confirmar = false;
+                egui::Window::new(tf("¿Cerrar {}?", &["Heroic"])).collapsible(false).resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                        ui.label(t("Se intentará un cierre normal primero. Si no responde, se forzará."));
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Cancelar")).clicked() { cerrar = true; }
+                            if ui.button(t("Forzar cierre")).clicked() { confirmar = true; }
+                        });
+                    });
+                if confirmar {
+                    cerrar = true;
+                    self.en_fondo(ctx, || heroic::HeroicManager::new().close(true));
+                    self.aviso = Some((true, tf("Cerrando {}…", &["Heroic"])));
                 }
             }
             Dialogo::ForzarCierre(o) => {
@@ -1103,10 +1276,10 @@ impl eframe::App for App {
             }
             Dialogo::Anadir(nombre) => {
                 let mut empezar = None;
-                let opcional = plataforma != Plataforma::Epic;
+                let opcional = !matches!(plataforma, Plataforma::Epic | Plataforma::Heroic);
                 egui::Window::new(tf("Iniciar sesión en {}", &[plataforma.nombre()])).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.label(match plataforma {
-                        Plataforma::Epic => t("¿Qué nombre le pongo a la cuenta nueva?"),
+                        Plataforma::Epic | Plataforma::Heroic => t("¿Qué nombre le pongo a la cuenta nueva?"),
                         Plataforma::Steam => t("Nombre para la cuenta (opcional; si no, uso el de Steam):"),
                         Plataforma::Minecraft => t("Nombre para la cuenta (opcional; si no, uso el de Minecraft):"),
                     });
@@ -1147,6 +1320,11 @@ impl eframe::App for App {
                                     Ok(tf("Sesión iniciada y guardada como «{}».", &[if n2.is_empty() { &m.nombre } else { &n2 }]))
                                 });
                             }
+                            Plataforma::Heroic => self.en_fondo(ctx, move || {
+                                let mgr = heroic::HeroicManager::new();
+                                let backup = mgr.begin_add_account()?;
+                                mgr.wait_and_save_new_account(&n2, backup.as_deref(), &c2)
+                            }),
                         }
                         self.aviso = Some((true, tf("Abriendo {} para iniciar sesión…", &[plataforma.nombre()])));
                         self.inicio = Some((n, corte));
@@ -1155,15 +1333,27 @@ impl eframe::App for App {
                 }
             }
             Dialogo::Guardar(nombre) => {
+                let es_heroic = plataforma == Plataforma::Heroic;
                 egui::Window::new(t("Guardar la cuenta actual")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                    ui.label(t("¿Con qué nombre guardas la cuenta que tiene Epic abierta ahora?"));
+                    ui.label(if es_heroic {
+                        t("¿Con qué nombre guardas la cuenta que tiene Heroic abierta ahora?")
+                    } else {
+                        t("¿Con qué nombre guardas la cuenta que tiene Epic abierta ahora?")
+                    });
                     ui.add(egui::TextEdit::singleline(nombre).hint_text(t("p. ej. Pilahito"))).request_focus();
                     ui.horizontal(|ui| {
                         let intro = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.button(t("Guardar")).clicked() || intro {
-                            self.aviso = Some(match cuentas::sesion_actual() {
-                                None => (false, t("No hay ninguna sesión de Epic iniciada para guardar.")),
-                                Some(s) => match cuentas::guardar(nombre, &s) { Ok(()) => (true, tf("Cuenta guardada como «{}».", &[nombre.trim()])), Err(e) => (false, e) },
+                            self.aviso = Some(if es_heroic {
+                                match heroic::HeroicManager::new().save_current(nombre) {
+                                    Ok(_) => (true, tf("Cuenta guardada como «{}».", &[nombre.trim()])),
+                                    Err(e) => (false, e),
+                                }
+                            } else {
+                                match cuentas::sesion_actual() {
+                                    None => (false, t("No hay ninguna sesión de Epic iniciada para guardar.")),
+                                    Some(s) => match cuentas::guardar(nombre, &s) { Ok(()) => (true, tf("Cuenta guardada como «{}».", &[nombre.trim()])), Err(e) => (false, e) },
+                                }
                             });
                             cerrar = true;
                         }
@@ -1179,6 +1369,19 @@ impl eframe::App for App {
                             if clave.starts_with("steam:") || clave.starts_with("mc:") {
                                 ajustes::poner_alias(clave, nuevo);
                                 self.aviso = Some((true, tf("Ahora se llama «{}».", &[nuevo.trim()])));
+                            } else if let Some(viejo) = clave.strip_prefix("heroic:") {
+                                let limpio = nuevo.trim().to_string();
+                                let nueva_clave = format!("heroic:{limpio}");
+                                self.aviso = Some(match heroic::HeroicManager::new().rename_account(viejo, &limpio) {
+                                    Ok(()) => {
+                                        if let Some(i) = self.iconos.remove(clave.as_str()) { self.iconos.insert(nueva_clave.clone(), i); iconos::guardar(&self.iconos); }
+                                        for f in self.ajustes.favoritas.iter_mut() { if f == clave { *f = nueva_clave.clone(); } }
+                                        if let Some(col) = self.ajustes.colores.remove(clave.as_str()) { self.ajustes.colores.insert(nueva_clave, col); }
+                                        ajustes::guardar(&self.ajustes);
+                                        (true, tf("Ahora se llama «{}».", &[&limpio]))
+                                    }
+                                    Err(e) => (false, e),
+                                });
                             } else {
                                 self.aviso = Some(match cuentas::renombrar(clave, nuevo) {
                                     Ok(()) => {
@@ -1202,6 +1405,7 @@ impl eframe::App for App {
                 let nombre = self.cuentas.iter().find(|x| x.clave == clave).map(|x| x.nombre.clone()).unwrap_or_default();
                 let es_steam = clave.starts_with("steam:");
                 let es_mc = clave.starts_with("mc:");
+                let es_heroic = clave.starts_with("heroic:");
                 let mut confirmar = false;
                 egui::Window::new(if es_steam { t("Quitar de Steam") } else if es_mc { t("Quitar del launcher") } else { t("Borrar copia") }).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     if es_mc {
@@ -1210,6 +1414,9 @@ impl eframe::App for App {
                     } else if es_steam {
                         ui.label(tf("¿Quitar «{}» de la lista de cuentas de Steam?", &[&nombre]));
                         ui.label(RichText::new(t("Se cierra Steam. La cuenta no se borra; solo tendrás que volver a iniciar sesión.")).size(12.0).color(c().tenue));
+                    } else if es_heroic {
+                        ui.label(tf("¿Borrar la copia guardada de «{}»?", &[&nombre]));
+                        ui.label(RichText::new(t("La copia de Heroic no se borra en el launcher; solo tendrás que volver a iniciar sesión para guardarla.")).size(12.0).color(c().tenue));
                     } else {
                         ui.label(tf("¿Borrar la copia guardada de «{}»?", &[&nombre]));
                         ui.label(RichText::new(t("La cuenta de Epic no se borra; solo tendrás que volver a iniciar sesión para guardarla.")).size(12.0).color(c().tenue));
@@ -1226,6 +1433,11 @@ impl eframe::App for App {
                     } else if let Some(id) = clave.strip_prefix("steam:") {
                         let id = id.to_string();
                         self.en_fondo(ctx, move || steam::olvidar(&id).map(|_| t("Cuenta quitada de Steam.")));
+                    } else if let Some(name) = clave.strip_prefix("heroic:") {
+                        self.aviso = Some(match heroic::HeroicManager::new().delete_account(name) {
+                            Ok(()) => (true, tf("Copia de «{}» borrada.", &[&nombre])),
+                            Err(e) => (false, e),
+                        });
                     } else {
                         self.aviso = Some(match cuentas::borrar_copia(&clave) { Ok(()) => (true, tf("Copia de «{}» borrada.", &[&nombre])), Err(e) => (false, e) });
                     }
@@ -1239,30 +1451,15 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|s|s=="--comprobar-juegos"){
-        println!("Epic Games Launcher: {}", procesos::abierto(procesos::Objetivo::Epic));
-        println!("Fortnite: {}", procesos::abierto(procesos::Objetivo::Fortnite));
-        println!("Juego de Epic abierto: {}", cuentas::juego_abierto());
-        return Ok(());
-    }
+    #[cfg(target_os = "windows")]
+    win::attach_parent_console_if_cli();
+    actualizar::limpiar_anterior();
     i18n::poner(&ajustes::cargar().idioma);
-    match args.first().map(String::as_str) {
-        Some("lista") => {
-            let activa = cuentas::sesion_actual().map(|s| cuentas::info(&s).cuenta_id).unwrap_or_default();
-            for n in llavero::guardadas().into_iter().filter(|n| n != cuentas::COPIA_ORIGINAL) {
-                let i = cuentas::sesion_de(&n).map(|s| cuentas::info(&s));
-                let marca = if i.as_ref().is_some_and(|i| i.cuenta_id == activa && !activa.is_empty()) { "★" } else { " " };
-                println!("{marca} {n}");
-            }
-            return Ok(());
+    if let Some(code) = cli::run_if_args() {
+        if code != 0 {
+            std::process::exit(code);
         }
-        Some("cambiar") if args.len() == 2 => {
-            match cuentas::cambiar(&args[1]) { Ok(m) => println!("{m}"), Err(e) => eprintln!("{e}") }
-            return Ok(());
-        }
-        Some("--version") => { println!("Jano {}", actualizar::ACTUAL); return Ok(()); }
-        _ => {}
+        return Ok(());
     }
     eframe::run_native(
         "Jano",

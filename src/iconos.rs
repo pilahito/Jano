@@ -61,9 +61,9 @@ pub fn icono_juego(clave: &str) -> Option<PathBuf> {
         }
         "rocket-league" => {
             let svg = ROCKET_SVG.iter().find(|p| Path::new(p).exists())?;
-            let ok = Command::new("rsvg-convert").args(["-w", "256", "-h", "256", "-o"]).arg(&destino).arg(svg)
-                .stderr(Stdio::null()).status().ok()?.success();
-            ok.then_some(destino)
+            let bytes = std::fs::read(svg).ok()?;
+            rasterizar_svg_a_png(&bytes, 256, &destino)?;
+            Some(destino)
         }
         _ => None,
     }
@@ -109,37 +109,69 @@ pub fn ruta_de(eleccion: &str) -> Option<PathBuf> {
     }
 }
 
-/// Selector de imagen del escritorio (`zenity` en Linux, diálogo nativo en Windows).
-#[cfg(windows)]
-pub fn elegir_imagen() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let ps = "Add-Type -AssemblyName System.Windows.Forms; \
-        $f = New-Object System.Windows.Forms.OpenFileDialog; \
-        $f.Title = 'Jano'; \
-        $f.Filter = 'Imagenes (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg'; \
-        if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }";
-    let o = Command::new("powershell")
-        .args(["-NoProfile", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    (o.status.success() && !r.is_empty()).then_some(r)
+/// Rasteriza un SVG en memoria con `resvg` + `tiny-skia` en un lienzo cuadrado `tam x tam`.
+pub fn rasterizar_svg(svg_bytes: &[u8], tam: u32) -> Option<tiny_skia::Pixmap> {
+    if tam == 0 {
+        return None;
+    }
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
+    let size = tree.size();
+    if size.width() <= 0.0 || size.height() <= 0.0 {
+        return None;
+    }
+    let mut pixmap = tiny_skia::Pixmap::new(tam, tam)?;
+    let scale = (tam as f32 / size.width()).min(tam as f32 / size.height());
+    let tx = (tam as f32 - size.width() * scale) * 0.5;
+    let ty = (tam as f32 - size.height() * scale) * 0.5;
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some(pixmap)
 }
 
-#[cfg(not(windows))]
-pub fn elegir_imagen() -> Option<String> {
-    let o = Command::new("zenity")
-        .args(["--file-selection", "--title=Jano", "--file-filter=Imágenes | *.png *.jpg *.jpeg"])
-        .output().ok()?;
-    let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    (o.status.success() && !r.is_empty()).then_some(r)
+/// Rasteriza bytes SVG y guarda el PNG resultante de forma atómica.
+pub fn rasterizar_svg_a_png(svg_bytes: &[u8], tam: u32, destino: &Path) -> Option<()> {
+    let pixmap = rasterizar_svg(svg_bytes, tam)?;
+    let png = pixmap.encode_png().ok()?;
+    crate::ajustes::escribir_atomico(destino, &png).ok()
 }
 
-/// Lee una imagen PNG/JPG y la deja lista para egui (reducida a 256 px para que vaya fluido).
+/// Selector de imagen nativo multiplataforma vía `rfd` (`xdg-portal` en Linux, sin GTK3).
+pub fn elegir_imagen() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Jano")
+        .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp", "svg"])
+        .pick_file()
+        .map(|p| p.display().to_string())
+}
+
+/// Lee una imagen PNG/JPG/WebP/SVG y la deja lista para egui (reducida a 256 px).
 pub fn decodificar(ruta: &Path) -> Option<eframe::egui::ColorImage> {
+    if ruta.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+        let datos = std::fs::read(ruta).ok()?;
+        let pixmap = rasterizar_svg(&datos, 256)?;
+        return Some(eframe::egui::ColorImage::from_rgba_premultiplied(
+            [pixmap.width() as usize, pixmap.height() as usize],
+            pixmap.data(),
+        ));
+    }
     let img = image::open(ruta).ok()?.thumbnail(256, 256).to_rgba8();
     let (w, h) = img.dimensions();
     Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rasteriza_svg_en_memoria() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#ff0000"/></svg>"##;
+        let pixmap = rasterizar_svg(svg, 64).expect("debe rasterizar el SVG");
+        assert_eq!(pixmap.width(), 64);
+        assert_eq!(pixmap.height(), 64);
+        assert!(pixmap.data().iter().any(|&b| b != 0));
+        assert!(rasterizar_svg(b"no es svg", 64).is_none());
+        assert!(rasterizar_svg(svg, 0).is_none());
+    }
 }
