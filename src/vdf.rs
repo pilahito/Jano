@@ -37,6 +37,7 @@ impl Nodo {
         }
         Some(n)
     }
+    #[cfg(any(not(target_os = "windows"), test))]
     pub fn ruta(&self, ruta: &[&str]) -> Option<&Nodo> {
         let mut n = self;
         for k in ruta { n = n.hijo(k)?; }

@@ -4,6 +4,7 @@
 //!   `%APPDATA%\jano\vault\<servicio>\<cuenta>.dpapi`, sin límite de 2560 bytes.
 //!
 //! Conserva los mismos nombres de servicio y esquemas (`titan-epic-cuentas`, `jano-heroic-cuentas`).
+#[cfg(any(target_os = "linux", test))]
 use std::collections::HashMap;
 
 /// Entrada que usa el Epic Games Launcher de Linux para guardar su sesión.

@@ -3,7 +3,9 @@
 //!  1. end4 / illogical-impulse: ~/.local/state/quickshell/user/generated/colors.json (Material You)
 //!  2. GTK 4 / GTK 3: @define-color de ~/.config/gtk-4.0/gtk.css (y sus @import), como libadwaita.
 use eframe::egui::{self, Color32};
-use std::path::{Path, PathBuf};
+#[cfg(any(not(target_os = "windows"), test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::RwLock;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
