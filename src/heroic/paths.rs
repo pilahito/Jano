@@ -2,11 +2,13 @@
 use std::path::{Path, PathBuf};
 
 pub const ENV_HEROIC_CONFIG: &str = "JANO_HEROIC_CONFIG";
+#[cfg(any(target_os = "linux", test))]
 pub const FLATPAK_APP_ID: &str = "com.heroicgameslauncher.hgl";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeroicKind {
     Native,
+    #[cfg(any(target_os = "linux", test))]
     Flatpak,
 }
 
@@ -34,6 +36,7 @@ impl HeroicPaths {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn infer_kind(path: &Path) -> HeroicKind {
     if path.to_string_lossy().contains(FLATPAK_APP_ID) {
         HeroicKind::Flatpak
@@ -46,6 +49,7 @@ fn infer_kind(path: &Path) -> HeroicKind {
 /// 1. `env_override` (`JANO_HEROIC_CONFIG`).
 /// 2. Nativa: `$XDG_CONFIG_HOME/heroic` (fallback `~/.config/heroic`).
 /// 3. Flatpak: `~/.var/app/com.heroicgameslauncher.hgl/config/heroic`.
+#[cfg(any(target_os = "linux", test))]
 pub fn resolve_from(
     env_override: Option<&Path>,
     xdg_config_home: Option<&Path>,

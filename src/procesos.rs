@@ -460,10 +460,8 @@ pub fn enviar_wm_close(pids: &[u32]) -> usize {
         let ctx = unsafe { &mut *(lparam as *mut Ctx<'_>) };
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        if ctx.pids.contains(&pid) {
-            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
-                ctx.enviados += 1;
-            }
+        if ctx.pids.contains(&pid) && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            ctx.enviados += 1;
         }
         1
     }
@@ -573,11 +571,6 @@ pub fn minecraft_abierto() -> bool {
 #[cfg(target_os = "windows")]
 pub fn minecraft_juego_abierto() -> bool {
     !pids_tipo_win(TipoWin::MinecraftJuego).is_empty()
-}
-
-#[cfg(target_os = "windows")]
-pub fn ventana_visible(o: Objetivo) -> Option<bool> {
-    Some(abierto(o))
 }
 
 #[cfg(target_os = "windows")]

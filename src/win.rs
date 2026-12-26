@@ -61,8 +61,10 @@ pub fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
         return None;
     }
     let words: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let s = from_wide_nul(&words);
     (!s.is_empty()).then_some(s)

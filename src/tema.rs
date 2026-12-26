@@ -79,6 +79,7 @@ fn luz(c: Color32) -> f32 {
 }
 
 /// Construye la paleta a partir de los colores base del sistema.
+#[cfg(any(not(target_os = "windows"), test))]
 fn construir(fondo: Color32, panel: Color32, texto: Color32, acento: Color32, boton: Color32, boton_texto: Color32, peligro: Option<Color32>) -> Paleta {
     let oscuro = luz(fondo) < 0.5;
     let base = if oscuro { OSCURA } else { CLARA };
@@ -113,6 +114,7 @@ pub fn archivos_sistema() -> Vec<PathBuf> {
 }
 
 /// Paleta Material You de end4 (colors.json con claves "background", "primary"…).
+#[cfg(any(not(target_os = "windows"), test))]
 pub fn desde_material(texto: &str) -> Option<Paleta> {
     let v: serde_json::Value = serde_json::from_str(texto).ok()?;
     let g = |k: &str| v.get(k).and_then(|x| x.as_str()).and_then(hex);
@@ -129,6 +131,7 @@ pub fn desde_material(texto: &str) -> Option<Paleta> {
 }
 
 /// Lee los @define-color de un CSS de GTK siguiendo sus @import (máx. 4 niveles).
+#[cfg(any(not(target_os = "windows"), test))]
 fn colores_gtk(ruta: &Path, prof: u8, out: &mut std::collections::HashMap<String, Color32>) {
     if prof > 4 { return; }
     let Ok(t) = std::fs::read_to_string(ruta) else { return };
@@ -148,6 +151,7 @@ fn colores_gtk(ruta: &Path, prof: u8, out: &mut std::collections::HashMap<String
     }
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 pub fn desde_gtk(ruta: &Path) -> Option<Paleta> {
     let mut m = std::collections::HashMap::new();
     colores_gtk(ruta, 0, &mut m);

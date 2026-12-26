@@ -14,11 +14,14 @@ pub const EPIC: [(&str, &str); 2] = [
 /// Servicio donde este programa guarda una copia por cuenta de Epic.
 pub const MIO: &str = "titan-epic-cuentas";
 /// Esquema Freedesktop que usa `keyring-rs` / el launcher oficial.
+#[cfg(any(target_os = "linux", test))]
 pub const XDG_SCHEMA_KEY: &str = "xdg:schema";
+#[cfg(any(target_os = "linux", test))]
 pub const XDG_SCHEMA_GENERIC: &str = "org.freedesktop.Secret.Generic";
 
 /// Añade `xdg:schema = org.freedesktop.Secret.Generic` al escribir para mantener
 /// compatibilidad exacta con `keyring-rs` y entradas creadas previamente.
+#[cfg(any(target_os = "linux", test))]
 pub fn atributos_con_esquema<'a>(atributos: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     let mut v = atributos.to_vec();
     if !v.iter().any(|(k, _)| *k == XDG_SCHEMA_KEY) {
@@ -28,6 +31,7 @@ pub fn atributos_con_esquema<'a>(atributos: &[(&'a str, &'a str)]) -> Vec<(&'a s
 }
 
 /// Extrae `username` ordenados y sin duplicados a partir de mapas de atributos.
+#[cfg(any(target_os = "linux", test))]
 pub fn usernames_de_atributos(items: &[HashMap<String, String>]) -> Vec<String> {
     let mut v: Vec<String> = items
         .iter()

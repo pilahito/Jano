@@ -1,18 +1,23 @@
 //! Detección robusta, cierre seguro y lanzamiento desacoplado de Heroic Games Launcher.
-use super::paths::{HeroicKind, FLATPAK_APP_ID};
+use super::paths::HeroicKind;
+#[cfg(any(target_os = "linux", test))]
+use super::paths::FLATPAK_APP_ID;
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeroicProcRole {
     Main,
+    #[cfg(any(target_os = "linux", test))]
     Helper,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn clean_base(path: &str) -> &str {
     let stripped = path.strip_suffix(" (deleted)").unwrap_or(path);
     stripped.rsplit(['/', '\\']).next().unwrap_or("")
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_excluded_binary(name_lower: &str) -> bool {
     name_lower.starts_with("python3.")
         || matches!(
@@ -61,6 +66,7 @@ fn is_excluded_binary(name_lower: &str) -> bool {
         )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn has_game_args(args: &[&str]) -> bool {
     for (i, raw) in args.iter().enumerate() {
         let lower = raw.to_ascii_lowercase();
@@ -93,6 +99,7 @@ fn has_game_args(args: &[&str]) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_heroic_binary_name(name_lower: &str) -> bool {
     matches!(
         name_lower,
@@ -100,6 +107,7 @@ fn is_heroic_binary_name(name_lower: &str) -> bool {
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_electron_binary_name(name_lower: &str) -> bool {
     name_lower == "electron"
         || name_lower.strip_prefix("electron").is_some_and(|rest| {
@@ -107,10 +115,12 @@ fn is_electron_binary_name(name_lower: &str) -> bool {
         })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_heroic_appimage_name(name_lower: &str) -> bool {
     name_lower.starts_with("heroic") && name_lower.ends_with(".appimage")
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_heroic_electron_arg(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
     if lower.contains(FLATPAK_APP_ID) {
@@ -139,6 +149,7 @@ fn is_heroic_electron_arg(arg: &str) -> bool {
 
 /// Clasifica si un proceso pertenece al launcher Heroic en Linux (nativo, AppImage, Flatpak o Electron),
 /// excluyendo explícitamente juegos hijos (Wine, Proton, umu, Fortnite o `legendary`).
+#[cfg(any(target_os = "linux", test))]
 pub fn classify_heroic_process(comm: &str, exe: &str, args: &[&str]) -> Option<HeroicProcRole> {
     let comm_l = comm.trim().to_ascii_lowercase();
     let exe_clean = exe.strip_suffix(" (deleted)").unwrap_or(exe);
@@ -214,6 +225,7 @@ pub fn build_launch_uri(app_name: Option<&str>) -> Result<Option<String>, String
 }
 
 /// Construye programa y argumentos para lanzar Heroic en Linux (o un juego concreto).
+#[cfg(any(target_os = "linux", test))]
 pub fn launch_args(
     kind: HeroicKind,
     app_name: Option<&str>,

@@ -28,6 +28,7 @@ impl Nodo {
         if let Some(o) = self.obj_mut() { o.push((k.into(), Nodo::Texto(v.into()))); }
     }
     /// Recorre una ruta de objetos creando los que falten.
+    #[cfg(not(target_os = "windows"))]
     pub fn ruta_mut(&mut self, ruta: &[&str]) -> Option<&mut Nodo> {
         let mut n = self;
         for k in ruta {

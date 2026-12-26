@@ -7,7 +7,7 @@ use std::process::Command;
 pub const REPO: &str = "pilahito/Jano";
 pub const ACTUAL: &str = env!("CARGO_PKG_VERSION");
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub fn nombre_binario_para_os(es_windows: bool) -> &'static str {
     if es_windows {
         "jano-windows-x86_64.exe"
