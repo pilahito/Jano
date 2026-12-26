@@ -171,7 +171,7 @@ mod dpapi {
         crate::ajustes::carpeta().join("vault").join(limpio)
     }
 
-    fn extraer_par(atributos: &[(&str, &str)]) -> Result<(&str, &str), String> {
+    fn extraer_par<'a>(atributos: &[(&'a str, &'a str)]) -> Result<(&'a str, &'a str), String> {
         let service = atributos
             .iter()
             .find(|(k, _)| *k == "service")
