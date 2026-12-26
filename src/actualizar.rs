@@ -352,20 +352,34 @@ mod pruebas {
     #[test]
     fn detecta_instalaciones_de_sistema() {
         use std::path::Path;
-        for sys in [
-            "/usr/bin/jano",
-            "/usr/local/bin/jano",
-            "/opt/jano/jano",
-            "/app/bin/jano",
-        ] {
-            assert!(ruta_es_de_sistema(Path::new(sys)));
-            assert!(es_instalacion_sistema_en(Path::new(sys), true, true));
+        #[cfg(not(target_os = "windows"))]
+        {
+            for sys in [
+                "/usr/bin/jano",
+                "/usr/local/bin/jano",
+                "/opt/jano/jano",
+                "/app/bin/jano",
+            ] {
+                assert!(ruta_es_de_sistema(Path::new(sys)));
+                assert!(es_instalacion_sistema_en(Path::new(sys), true, true));
+            }
+            let user_bin = Path::new("/home/david/.local/bin/jano");
+            assert!(!ruta_es_de_sistema(user_bin));
+            assert!(!es_instalacion_sistema_en(user_bin, true, true));
+            assert!(es_instalacion_sistema_en(user_bin, false, true));
+            assert!(es_instalacion_sistema_en(user_bin, true, false));
         }
-        let user_bin = Path::new("/home/david/.local/bin/jano");
-        assert!(!ruta_es_de_sistema(user_bin));
-        assert!(!es_instalacion_sistema_en(user_bin, true, true));
-        assert!(es_instalacion_sistema_en(user_bin, false, true));
-        assert!(es_instalacion_sistema_en(user_bin, true, false));
+        #[cfg(target_os = "windows")]
+        {
+            let sys = Path::new(r"C:\Program Files\Jano\jano.exe");
+            assert!(ruta_es_de_sistema(sys));
+            assert!(es_instalacion_sistema_en(sys, true, true));
+            let user_bin = Path::new(r"C:\Users\david\Apps\Jano\jano.exe");
+            assert!(!ruta_es_de_sistema(user_bin));
+            assert!(!es_instalacion_sistema_en(user_bin, true, true));
+            assert!(es_instalacion_sistema_en(user_bin, false, true));
+            assert!(es_instalacion_sistema_en(user_bin, true, false));
+        }
 
         assert!(ruta_es_de_sistema_windows(r"C:\Program Files\Jano\jano.exe"));
         assert!(ruta_es_de_sistema_windows(r"C:\Program Files (x86)\Jano\jano.exe"));
