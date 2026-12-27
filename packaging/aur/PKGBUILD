@@ -19,7 +19,7 @@ optdepends=(
   'noto-fonts-cjk: tipografías para idioma chino'
 )
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/pilahito/Jano/releases/download/v${pkgver}/jano-linux-x86_64.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('f0dca2b00830d8a3ddef346296b20978d8a01c0768d6f40bb77e62553dbe7bfc')
 
 package() {
   install -Dm755 "${srcdir}/jano" "${pkgdir}/usr/bin/jano"
