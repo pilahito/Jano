@@ -1,6 +1,6 @@
 # Maintainer: pilahito
 pkgname=jano-bin
-pkgver=1.4.0
+pkgver=1.4.1
 pkgrel=1
 pkgdesc="Cambia de cuenta local de Epic Games, Heroic, Steam y Minecraft sin perder sesiones"
 arch=('x86_64')

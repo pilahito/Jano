@@ -17,8 +17,8 @@ mod iconos;
 mod kaspersky;
 mod llavero;
 mod minecraft;
-mod steam;
 mod procesos;
+mod steam;
 mod tema;
 mod vdf;
 #[cfg(target_os = "windows")]
@@ -26,9 +26,9 @@ mod win;
 
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
 use i18n::{t, tf};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use tema::c;
 
@@ -37,7 +37,7 @@ const AYUDA_SESIONES_EPIC:&str="https://www.epicgames.com/help/c-45487929/c-3897
 
 const TARJETA: Vec2 = Vec2::new(150.0, 172.0);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Plataforma {
     Epic,
     Steam,
@@ -91,6 +91,57 @@ struct Cuenta {
     heroic: Option<heroic::HeroicAccount>,
 }
 
+struct SnapshotPlataforma {
+    plataforma: Plataforma,
+    cuentas: Vec<Cuenta>,
+    alias: HashMap<String, String>,
+    juego: bool,
+    fortnite: bool,
+    otro_juego: bool,
+    launcher: bool,
+    steam_instalado: bool,
+    mc_instalado: bool,
+    heroic_instalado: bool,
+    epic_para_heroic: Vec<String>,
+}
+
+struct EstadoVivo {
+    plataforma: Plataforma,
+    juego: bool,
+    fortnite: bool,
+    otro_juego: bool,
+    launcher: bool,
+    huella_tema: u128,
+    tiene_tema_sistema: bool,
+}
+
+enum DestinoArchivo {
+    Cuenta(String),
+    Galeria(String),
+    Kaspersky,
+}
+
+enum PostAccion {
+    RenombrarMeta { vieja: String, nueva: String },
+    IconoListo { clave: String, ruta_png: String },
+}
+
+struct ResultadoTarea {
+    resultado: Result<String, String>,
+    post: Option<PostAccion>,
+}
+
+#[derive(Default)]
+struct CacheExistentes {
+    epic: Vec<String>,
+    steam: Vec<String>,
+    mc: Vec<String>,
+}
+
+type GaleriaPayload = (Vec<galeria::Candidato>, Vec<String>);
+type KasperskyInitPayload = (Vec<kaspersky::CuentaDetectada>, CacheExistentes);
+type KasperskyAnalisisPayload = Result<(Vec<kaspersky::CuentaDetectada>, String), String>;
+
 /// Colores para el acento de la app y el avatar de cada cuenta.
 const COLORES: [(&str, &str); 6] = [
     ("Jade", "#3ecf9e"), ("Azul", "#3d8bfd"), ("Violeta", "#9b6bff"),
@@ -126,19 +177,41 @@ struct App {
     plataforma: Plataforma,
     cuentas: Vec<Cuenta>,
     juego: bool,
+    fortnite_abierto: bool,
+    otro_juego_abierto: bool,
     launcher: bool,
+    steam_instalado: bool,
+    mc_instalado: bool,
+    heroic_instalado: bool,
+    epic_para_heroic: Vec<String>,
+    instalacion_sistema: bool,
+    tiene_tema_sistema: bool,
     seleccion: Option<String>,
     aviso: Option<(bool, String)>,
-    tarea: Option<Receiver<Result<String, String>>>,
+    tarea: Option<Receiver<ResultadoTarea>>,
+    recarga_gen: u64,
+    recargando: bool,
+    recarga_rx: Option<Receiver<(u64, SnapshotPlataforma)>>,
+    sondeo_rx: Option<Receiver<EstadoVivo>>,
+    archivo_rx: Option<Receiver<(DestinoArchivo, Option<String>)>>,
     dialogo: Dialogo,
     ajustes: ajustes::Ajustes,
     alias: HashMap<String, String>,
     iconos: HashMap<String, String>,
     texturas: HashMap<String, Option<egui::TextureHandle>>,
+    texturas_pendientes: HashSet<String>,
+    textura_tx: Sender<(String, Option<egui::ColorImage>)>,
+    textura_rx: Receiver<(String, Option<egui::ColorImage>)>,
     galeria: Vec<galeria::Candidato>,
-    galeria_rx: Option<Receiver<Vec<galeria::Candidato>>>,
+    galeria_rx: Option<Receiver<GaleriaPayload>>,
     papirus: Vec<String>,
     miniaturas: HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+    miniatura_pendientes: HashSet<std::path::PathBuf>,
+    miniatura_tx: Sender<(std::path::PathBuf, Option<egui::ColorImage>)>,
+    miniatura_rx: Receiver<(std::path::PathBuf, Option<egui::ColorImage>)>,
+    kaspersky_existentes: CacheExistentes,
+    kaspersky_init_rx: Option<Receiver<KasperskyInitPayload>>,
+    kaspersky_analisis_rx: Option<Receiver<KasperskyAnalisisPayload>>,
     inicio: Option<(String, Arc<AtomicBool>)>,
     version_nueva: Option<actualizar::Version>,
     version_rx: Option<Receiver<Result<Option<actualizar::Version>, String>>>,
@@ -212,91 +285,132 @@ fn cargar_fuentes(ctx: &egui::Context, cjk: bool, deva: bool) {
     ctx.set_fonts(f);
 }
 
-impl App {
-    fn nuevo(cc: &eframe::CreationContext<'_>) -> Self {
-        let aj = ajustes::cargar();
-        i18n::poner(&aj.idioma);
-        tema::aplicar(&cc.egui_ctx, &aj.tema, &aj.acento);
-        let plataforma = match aj.plataforma.as_str() {
-            "steam" => Plataforma::Steam,
-            "minecraft" => Plataforma::Minecraft,
-            "heroic" => Plataforma::Heroic,
-            _ => Plataforma::Epic,
-        };
-        let mut a = Self {
-            plataforma, cuentas: vec![], juego: false, launcher: false, seleccion: None, aviso: None, tarea: None,
-            dialogo: Dialogo::Ninguno, ajustes: aj, alias: HashMap::new(), iconos: iconos::cargar(), texturas: HashMap::new(),
-            galeria: Vec::new(), galeria_rx: None, papirus: Vec::new(), miniaturas: HashMap::new(), inicio: None,
-            version_nueva: None, version_rx: None, huella_tema: tema::huella(), ultima_mirada: 0.0, fuentes: (false, false),
-        };
-        a.poner_fuentes(&cc.egui_ctx);
-        if a.ajustes.actualizaciones { a.buscar_version(&cc.egui_ctx); }
-        a.recargar();
-        a
-    }
-
-    /// Carga las fuentes de chino o hindi solo cuando hacen falta (una vez cargadas se quedan).
-    fn poner_fuentes(&mut self, ctx: &egui::Context) {
-        let l = i18n::actual();
-        let quiere = (self.fuentes.0 || l == "zh", self.fuentes.1 || l == "hi");
-        if quiere != self.fuentes {
-            cargar_fuentes(ctx, quiere.0, quiere.1);
-            self.fuentes = quiere;
-        }
-    }
-
-    fn buscar_version(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = mpsc::channel();
-        let cx = ctx.clone();
-        std::thread::spawn(move || { let _ = tx.send(actualizar::buscar()); cx.request_repaint(); });
-        self.version_rx = Some(rx);
-    }
-
-    fn recargar(&mut self) {
-        self.alias = ajustes::alias();
-        match self.plataforma {
-            Plataforma::Epic => {
-                let activa = cuentas::sesion_actual().map(|s| cuentas::info(&s).cuenta_id).unwrap_or_default();
-                self.cuentas = llavero::guardadas().into_iter().filter(|n| n != cuentas::COPIA_ORIGINAL).map(|n| {
-                    let info = cuentas::sesion_de(&n).map(|s| cuentas::info(&s)).unwrap_or(cuentas::Info { cuenta_id: String::new(), caduca: None });
+/// Construye el estado de la plataforma activa fuera del hilo de UI.
+fn cargar_snapshot(plataforma: Plataforma, favoritas: Vec<String>) -> SnapshotPlataforma {
+    let alias = ajustes::alias();
+    let steam_instalado = steam::instalado();
+    let mc_instalado = minecraft::instalado();
+    let mut heroic_instalado = false;
+    let mut epic_para_heroic = Vec::new();
+    let (mut cuentas, juego, fortnite, otro_juego, launcher) = match plataforma {
+        Plataforma::Epic => {
+            let activa = cuentas::sesion_actual()
+                .map(|s| cuentas::info(&s).cuenta_id)
+                .unwrap_or_default();
+            let list: Vec<Cuenta> = llavero::guardadas()
+                .into_iter()
+                .filter(|n| n != cuentas::COPIA_ORIGINAL)
+                .map(|n| {
+                    let info = cuentas::sesion_de(&n)
+                        .map(|s| cuentas::info(&s))
+                        .unwrap_or(cuentas::Info {
+                            cuenta_id: String::new(),
+                            caduca: None,
+                        });
                     let es = !info.cuenta_id.is_empty() && info.cuenta_id == activa;
                     Cuenta {
-                        clave: n.clone(), nombre: n, activa: es, steam: None, mc: None, heroic: None,
-                        estado: info.caduca.map(|d| tf("válida hasta {}", &[&d])).unwrap_or_else(|| t("se renueva al usarla")),
+                        clave: n.clone(),
+                        nombre: n,
+                        activa: es,
+                        steam: None,
+                        mc: None,
+                        heroic: None,
+                        estado: info
+                            .caduca
+                            .map(|d| tf("válida hasta {}", &[&d]))
+                            .unwrap_or_else(|| t("se renueva al usarla")),
                     }
-                }).collect();
-                self.juego = cuentas::juego_abierto();
-                self.launcher = cuentas::launcher_abierto();
-            }
-            Plataforma::Steam => {
-                let activa = steam::activa();
-                self.cuentas = steam::cuentas().into_iter().map(|s| {
+                })
+                .collect();
+            let fn_ab = procesos::abierto(procesos::Objetivo::Fortnite);
+            let otro = procesos::otro_juego();
+            (
+                list,
+                fn_ab || otro,
+                fn_ab,
+                otro,
+                cuentas::launcher_abierto(),
+            )
+        }
+        Plataforma::Steam => {
+            let activa = steam::activa();
+            let list = steam::cuentas()
+                .into_iter()
+                .map(|s| {
                     let clave = format!("steam:{}", s.id);
                     Cuenta {
-                        nombre: self.alias.get(&clave).cloned().unwrap_or_else(|| if s.persona.is_empty() { s.cuenta.clone() } else { s.persona.clone() }),
+                        nombre: alias.get(&clave).cloned().unwrap_or_else(|| {
+                            if s.persona.is_empty() {
+                                s.cuenta.clone()
+                            } else {
+                                s.persona.clone()
+                            }
+                        }),
                         activa: !activa.is_empty() && activa.eq_ignore_ascii_case(&s.cuenta),
-                        estado: s.cuenta.clone(), clave, steam: Some(s), mc: None, heroic: None,
+                        estado: s.cuenta.clone(),
+                        clave,
+                        steam: Some(s),
+                        mc: None,
+                        heroic: None,
                     }
-                }).collect();
-                self.juego = steam::juego_abierto();
-                self.launcher = steam::abierto();
-            }
-            Plataforma::Minecraft => {
-                self.cuentas = minecraft::cuentas().into_iter().map(|m| {
+                })
+                .collect();
+            (
+                list,
+                steam::juego_abierto(),
+                false,
+                false,
+                steam::abierto(),
+            )
+        }
+        Plataforma::Minecraft => {
+            let list = minecraft::cuentas()
+                .into_iter()
+                .map(|m| {
                     let clave = format!("mc:{}", m.id);
                     Cuenta {
-                        nombre: self.alias.get(&clave).cloned().unwrap_or_else(|| m.nombre.clone()),
+                        nombre: alias
+                            .get(&clave)
+                            .cloned()
+                            .unwrap_or_else(|| m.nombre.clone()),
                         activa: m.activa,
-                        estado: if m.tipo == "MSA" { "Microsoft".into() } else { m.tipo.clone() },
-                        clave, steam: None, mc: Some(m), heroic: None,
+                        estado: if m.tipo == "MSA" {
+                            "Microsoft".into()
+                        } else {
+                            m.tipo.clone()
+                        },
+                        clave,
+                        steam: None,
+                        mc: Some(m),
+                        heroic: None,
                     }
-                }).collect();
-                self.juego = minecraft::juego_abierto();
-                self.launcher = minecraft::abierto();
-            }
-            Plataforma::Heroic => {
-                let mgr = heroic::HeroicManager::new();
-                self.cuentas = mgr.list_accounts().into_iter().map(|h| {
+                })
+                .collect();
+            (
+                list,
+                minecraft::juego_abierto(),
+                false,
+                false,
+                minecraft::abierto(),
+            )
+        }
+        Plataforma::Heroic => {
+            let mgr = heroic::HeroicManager::new();
+            heroic_instalado = mgr.is_installed();
+            let accounts = mgr.list_accounts();
+            let en_heroic: Vec<String> = accounts
+                .iter()
+                .map(|h| h.name.to_ascii_lowercase())
+                .collect();
+            epic_para_heroic = llavero::guardadas()
+                .into_iter()
+                .filter(|n| {
+                    n != cuentas::COPIA_ORIGINAL && !en_heroic.contains(&n.to_ascii_lowercase())
+                })
+                .collect();
+            let list = accounts
+                .into_iter()
+                .map(|h| {
                     let clave = format!("heroic:{}", h.name);
                     let estado = if h.display_name.is_empty() || h.display_name == h.name {
                         h.account_id.chars().take(8).collect::<String>()
@@ -312,178 +426,728 @@ impl App {
                         mc: None,
                         heroic: Some(h),
                     }
-                }).collect();
-                self.juego = mgr.is_game_running();
-                self.launcher = mgr.is_running();
-            }
+                })
+                .collect();
+            let fn_ab = procesos::abierto(procesos::Objetivo::Fortnite);
+            let otro = procesos::otro_juego();
+            (list, fn_ab || otro, fn_ab, otro, mgr.is_running())
         }
-        // Favoritas primero (el orden entre ellas se mantiene).
-        let fav = self.ajustes.favoritas.clone();
-        self.cuentas.sort_by_key(|x| !fav.contains(&x.clave));
-        self.texturas.clear();
+    };
+    cuentas.sort_by_key(|x| !favoritas.contains(&x.clave));
+    SnapshotPlataforma {
+        plataforma,
+        cuentas,
+        alias,
+        juego,
+        fortnite,
+        otro_juego,
+        launcher,
+        steam_instalado,
+        mc_instalado,
+        heroic_instalado,
+        epic_para_heroic,
+    }
+}
+
+fn sondear_estado_vivo(plataforma: Plataforma) -> EstadoVivo {
+    let (juego, fortnite, otro_juego, launcher) = match plataforma {
+        Plataforma::Epic => {
+            let fn_ab = procesos::abierto(procesos::Objetivo::Fortnite);
+            let otro = procesos::otro_juego();
+            (fn_ab || otro, fn_ab, otro, cuentas::launcher_abierto())
+        }
+        Plataforma::Heroic => {
+            let fn_ab = procesos::abierto(procesos::Objetivo::Fortnite);
+            let otro = procesos::otro_juego();
+            (
+                fn_ab || otro,
+                fn_ab,
+                otro,
+                heroic::process::is_heroic_running(),
+            )
+        }
+        Plataforma::Steam => (steam::juego_abierto(), false, false, steam::abierto()),
+        Plataforma::Minecraft => (
+            minecraft::juego_abierto(),
+            false,
+            false,
+            minecraft::abierto(),
+        ),
+    };
+    EstadoVivo {
+        plataforma,
+        juego,
+        fortnite,
+        otro_juego,
+        launcher,
+        huella_tema: tema::huella(),
+        tiene_tema_sistema: tema::del_sistema().is_some(),
+    }
+}
+
+impl App {
+    fn nuevo(cc: &eframe::CreationContext<'_>) -> Self {
+        let aj = ajustes::cargar();
+        i18n::poner(&aj.idioma);
+        tema::aplicar(&cc.egui_ctx, &aj.tema, &aj.acento);
+        let plataforma = match aj.plataforma.as_str() {
+            "steam" => Plataforma::Steam,
+            "minecraft" => Plataforma::Minecraft,
+            "heroic" => Plataforma::Heroic,
+            _ => Plataforma::Epic,
+        };
+        let (textura_tx, textura_rx) = mpsc::channel();
+        let (miniatura_tx, miniatura_rx) = mpsc::channel();
+        let mut a = Self {
+            plataforma,
+            cuentas: vec![],
+            juego: false,
+            fortnite_abierto: false,
+            otro_juego_abierto: false,
+            launcher: false,
+            steam_instalado: true,
+            mc_instalado: true,
+            heroic_instalado: true,
+            epic_para_heroic: Vec::new(),
+            instalacion_sistema: actualizar::es_instalacion_sistema(),
+            tiene_tema_sistema: true,
+            seleccion: None,
+            aviso: None,
+            tarea: None,
+            recarga_gen: 0,
+            recargando: false,
+            recarga_rx: None,
+            sondeo_rx: None,
+            archivo_rx: None,
+            dialogo: Dialogo::Ninguno,
+            ajustes: aj,
+            alias: HashMap::new(),
+            iconos: iconos::cargar(),
+            texturas: HashMap::new(),
+            texturas_pendientes: HashSet::new(),
+            textura_tx,
+            textura_rx,
+            galeria: Vec::new(),
+            galeria_rx: None,
+            papirus: Vec::new(),
+            miniaturas: HashMap::new(),
+            miniatura_pendientes: HashSet::new(),
+            miniatura_tx,
+            miniatura_rx,
+            kaspersky_existentes: CacheExistentes::default(),
+            kaspersky_init_rx: None,
+            kaspersky_analisis_rx: None,
+            inicio: None,
+            version_nueva: None,
+            version_rx: None,
+            huella_tema: tema::huella(),
+            ultima_mirada: -10.0,
+            fuentes: (false, false),
+        };
+        a.poner_fuentes(&cc.egui_ctx);
+        if a.ajustes.actualizaciones {
+            a.buscar_version(&cc.egui_ctx);
+        }
+        // Primera carga y sondeo en segundo plano para nunca bloquear el arranque en Wayland.
+        a.recargar_async(&cc.egui_ctx);
+        a
     }
 
-    fn cambiar_plataforma(&mut self, p: Plataforma) {
-        if p == self.plataforma { return; }
+    /// Carga las fuentes de chino o hindi solo cuando hacen falta (una vez cargadas se quedan).
+    fn poner_fuentes(&mut self, ctx: &egui::Context) {
+        let l = i18n::actual();
+        let quiere = (self.fuentes.0 || l == "zh", self.fuentes.1 || l == "hi");
+        if quiere != self.fuentes {
+            cargar_fuentes(ctx, quiere.0, quiere.1);
+            self.fuentes = quiere;
+        }
+    }
+
+    fn buscar_version(&mut self, ctx: &egui::Context) {
+        if self.version_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(actualizar::buscar());
+            cx.request_repaint();
+        });
+        self.version_rx = Some(rx);
+    }
+
+    /// Lanza la lectura del llavero, archivos y procesos de la plataforma activa en segundo plano.
+    fn recargar_async(&mut self, ctx: &egui::Context) {
+        self.recarga_gen = self.recarga_gen.wrapping_add(1);
+        let gen = self.recarga_gen;
+        let plat = self.plataforma;
+        let fav = self.ajustes.favoritas.clone();
+        let (tx, rx) = mpsc::channel();
+        let cx = ctx.clone();
+        self.recarga_rx = Some(rx);
+        self.recargando = true;
+        std::thread::spawn(move || {
+            let snap = cargar_snapshot(plat, fav);
+            let _ = tx.send((gen, snap));
+            cx.request_repaint();
+        });
+    }
+
+    fn aplicar_snapshot(&mut self, snap: SnapshotPlataforma) {
+        if snap.plataforma != self.plataforma {
+            return;
+        }
+        self.alias = snap.alias;
+        self.cuentas = snap.cuentas;
+        self.juego = snap.juego;
+        self.fortnite_abierto = snap.fortnite;
+        self.otro_juego_abierto = snap.otro_juego;
+        self.launcher = snap.launcher;
+        self.steam_instalado = snap.steam_instalado;
+        self.mc_instalado = snap.mc_instalado;
+        self.heroic_instalado = snap.heroic_instalado;
+        self.epic_para_heroic = snap.epic_para_heroic;
+        self.texturas.clear();
+        self.texturas_pendientes.clear();
+    }
+
+    fn cambiar_plataforma(&mut self, ctx: &egui::Context, p: Plataforma) {
+        if p == self.plataforma {
+            return;
+        }
         self.plataforma = p;
         self.seleccion = None;
         self.aviso = None;
+        self.cuentas.clear();
         self.ajustes.plataforma = p.clave().into();
-        ajustes::guardar(&self.ajustes);
-        self.recargar();
+        let aj = self.ajustes.clone();
+        std::thread::spawn(move || {
+            ajustes::guardar(&aj);
+        });
+        self.recargar_async(ctx);
     }
 
     fn cuenta(&self, clave: &str) -> Option<&Cuenta> {
         self.cuentas.iter().find(|c| c.clave == clave)
     }
 
-    /// Textura del icono de una cuenta: el elegido o, en Steam, su avatar.
+    /// Textura del icono de una cuenta: cargada de forma asíncrona para no bloquear el frame.
     fn textura(&mut self, ctx: &egui::Context, clave: &str) -> Option<egui::TextureHandle> {
         let eleccion = self.iconos.get(clave).cloned().unwrap_or_default();
         let llave = format!("{clave}|{eleccion}");
-        if !self.texturas.contains_key(&llave) {
-            let ruta = iconos::ruta_de(&eleccion).or_else(|| clave.strip_prefix("steam:").and_then(steam::avatar));
-            let tx = ruta.and_then(|p| iconos::decodificar(&p)).map(|img| ctx.load_texture(llave.clone(), img, egui::TextureOptions::LINEAR));
-            self.texturas.insert(llave.clone(), tx);
+        if let Some(tx) = self.texturas.get(&llave) {
+            return tx.clone();
         }
-        self.texturas.get(&llave).cloned().flatten()
+        if self.texturas_pendientes.insert(llave.clone()) {
+            let clave_bg = clave.to_string();
+            let eleccion_bg = eleccion;
+            let llave_bg = llave.clone();
+            let tx = self.textura_tx.clone();
+            let cx = ctx.clone();
+            std::thread::spawn(move || {
+                let ruta = iconos::ruta_de(&eleccion_bg)
+                    .or_else(|| clave_bg.strip_prefix("steam:").and_then(steam::avatar));
+                let img = ruta.and_then(|p| iconos::decodificar(&p));
+                let _ = tx.send((llave_bg, img));
+                cx.request_repaint();
+            });
+        }
+        None
     }
 
     fn abrir_galeria(&mut self, ctx: &egui::Context, cuenta: String) {
         if self.galeria.is_empty() && self.galeria_rx.is_none() {
             let (tx, rx) = mpsc::channel();
             let cx = ctx.clone();
-            std::thread::spawn(move || { let _ = tx.send(galeria::escanear()); cx.request_repaint(); });
+            std::thread::spawn(move || {
+                let cands = galeria::escanear();
+                let pap = galeria::todos_papirus();
+                let _ = tx.send((cands, pap));
+                cx.request_repaint();
+            });
             self.galeria_rx = Some(rx);
-            self.papirus = galeria::todos_papirus();
         }
-        self.dialogo = Dialogo::Galeria { cuenta, buscar: String::new() };
+        self.dialogo = Dialogo::Galeria {
+            cuenta,
+            buscar: String::new(),
+        };
     }
 
-    fn miniatura(&mut self, ctx: &egui::Context, ruta: &std::path::Path, presupuesto: &mut u32) -> Option<egui::TextureHandle> {
-        if let Some(tx) = self.miniaturas.get(ruta) { return tx.clone(); }
-        if *presupuesto == 0 { ctx.request_repaint(); return None; }
-        *presupuesto -= 1;
-        let tx = galeria::rasterizar(ruta, 96).and_then(|p| iconos::decodificar(&p))
-            .map(|img| ctx.load_texture(ruta.display().to_string(), img, egui::TextureOptions::LINEAR));
-        self.miniaturas.insert(ruta.to_path_buf(), tx.clone());
-        tx
+    fn miniatura(&mut self, ctx: &egui::Context, ruta: &std::path::Path) -> Option<egui::TextureHandle> {
+        if let Some(tx) = self.miniaturas.get(ruta) {
+            return tx.clone();
+        }
+        let pb = ruta.to_path_buf();
+        if self.miniatura_pendientes.insert(pb.clone()) {
+            let tx = self.miniatura_tx.clone();
+            let cx = ctx.clone();
+            std::thread::spawn(move || {
+                let img = galeria::rasterizar(&pb, 96).and_then(|p| iconos::decodificar(&p));
+                let _ = tx.send((pb, img));
+                cx.request_repaint();
+            });
+        }
+        None
+    }
+
+    fn abrir_selector_archivo(&mut self, ctx: &egui::Context, destino: DestinoArchivo) {
+        if self.archivo_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cx = ctx.clone();
+        self.archivo_rx = Some(rx);
+        std::thread::spawn(move || {
+            let elegido = match &destino {
+                DestinoArchivo::Cuenta(_) | DestinoArchivo::Galeria(_) => iconos::elegir_imagen(),
+                DestinoArchivo::Kaspersky => rfd::FileDialog::new()
+                    .set_title("Elegir exportación de Kaspersky o Bitwarden")
+                    .add_filter("Exportaciones", &["txt", "csv", "json"])
+                    .pick_file()
+                    .map(|p| p.display().to_string()),
+            };
+            let _ = tx.send((destino, elegido));
+            cx.request_repaint();
+        });
+    }
+
+    fn abrir_kaspersky(&mut self, ctx: &egui::Context) {
+        self.dialogo = Dialogo::Kaspersky {
+            ruta: String::new(),
+            mostrar_otras: false,
+            vista: Vec::new(),
+            mensaje: Some((true, "Cargando cuentas existentes…".into())),
+        };
+        let (tx, rx) = mpsc::channel();
+        let cx = ctx.clone();
+        self.kaspersky_init_rx = Some(rx);
+        std::thread::spawn(move || {
+            let vista = kaspersky::cargar_pendientes();
+            let existentes = CacheExistentes {
+                epic: llavero::guardadas(),
+                steam: steam::cuentas()
+                    .into_iter()
+                    .flat_map(|c| [c.cuenta, c.persona])
+                    .collect(),
+                mc: minecraft::cuentas().into_iter().map(|c| c.nombre).collect(),
+            };
+            let _ = tx.send((vista, existentes));
+            cx.request_repaint();
+        });
+    }
+
+    fn drenar_canales(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.tarea {
+            if let Ok(res) = rx.try_recv() {
+                if let Some(post) = res.post {
+                    match post {
+                        PostAccion::RenombrarMeta { vieja, nueva } => {
+                            if let Some(i) = self.iconos.remove(vieja.as_str()) {
+                                self.iconos.insert(nueva.clone(), i);
+                                let iconos = self.iconos.clone();
+                                std::thread::spawn(move || iconos::guardar(&iconos));
+                            }
+                            for f in self.ajustes.favoritas.iter_mut() {
+                                if f == &vieja {
+                                    *f = nueva.clone();
+                                }
+                            }
+                            if let Some(col) = self.ajustes.colores.remove(vieja.as_str()) {
+                                self.ajustes.colores.insert(nueva, col);
+                            }
+                            let aj = self.ajustes.clone();
+                            std::thread::spawn(move || ajustes::guardar(&aj));
+                        }
+                        PostAccion::IconoListo { clave, ruta_png } => {
+                            self.poner_icono(&clave, &ruta_png);
+                        }
+                    }
+                }
+                self.aviso = Some(match res.resultado {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                });
+                self.tarea = None;
+                self.inicio = None;
+                self.recargar_async(ctx);
+            }
+        }
+
+        if let Some(rx) = &self.recarga_rx {
+            if let Ok((gen, snap)) = rx.try_recv() {
+                self.recarga_rx = None;
+                self.recargando = false;
+                if gen == self.recarga_gen {
+                    self.aplicar_snapshot(snap);
+                }
+            }
+        }
+
+        if let Some(rx) = &self.sondeo_rx {
+            if let Ok(st) = rx.try_recv() {
+                self.sondeo_rx = None;
+                self.tiene_tema_sistema = st.tiene_tema_sistema;
+                if st.plataforma == self.plataforma && self.tarea.is_none() && !self.recargando {
+                    let antes = self.juego;
+                    self.juego = st.juego;
+                    self.fortnite_abierto = st.fortnite;
+                    self.otro_juego_abierto = st.otro_juego;
+                    self.launcher = st.launcher;
+                    if antes
+                        && !self.juego
+                        && self
+                            .aviso
+                            .as_ref()
+                            .is_some_and(|(_, texto)| *texto == self.aviso_juego())
+                    {
+                        self.aviso = None;
+                    }
+                }
+                if self.ajustes.tema == "sistema" && st.huella_tema != self.huella_tema {
+                    self.huella_tema = st.huella_tema;
+                    tema::aplicar(ctx, "sistema", &self.ajustes.acento);
+                }
+            }
+        }
+
+        if let Some(rx) = &self.version_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.version_rx = None;
+                match r {
+                    Ok(Some(v)) => self.version_nueva = Some(v),
+                    Ok(None) => {
+                        if matches!(self.dialogo, Dialogo::Ajustes) {
+                            self.aviso = Some((true, t("Jano está al día.")));
+                        }
+                    }
+                    Err(e) => {
+                        if matches!(self.dialogo, Dialogo::Ajustes) {
+                            self.aviso = Some((false, e));
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Ok((llave, img)) = self.textura_rx.try_recv() {
+            self.texturas_pendientes.remove(&llave);
+            let tx = img.map(|i| ctx.load_texture(llave.clone(), i, egui::TextureOptions::LINEAR));
+            self.texturas.insert(llave, tx);
+        }
+
+        while let Ok((ruta, img)) = self.miniatura_rx.try_recv() {
+            self.miniatura_pendientes.remove(&ruta);
+            let tx = img.map(|i| {
+                ctx.load_texture(ruta.display().to_string(), i, egui::TextureOptions::LINEAR)
+            });
+            self.miniaturas.insert(ruta, tx);
+        }
+
+        if let Some(rx) = &self.galeria_rx {
+            if let Ok((cands, pap)) = rx.try_recv() {
+                self.galeria = cands;
+                self.papirus = pap;
+                self.galeria_rx = None;
+            }
+        }
+
+        if let Some(rx) = &self.kaspersky_init_rx {
+            if let Ok((vista, existentes)) = rx.try_recv() {
+                self.kaspersky_init_rx = None;
+                self.kaspersky_existentes = existentes;
+                if let Dialogo::Kaspersky {
+                    vista: v,
+                    mensaje: m,
+                    ..
+                } = &mut self.dialogo
+                {
+                    *v = vista;
+                    *m = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.kaspersky_analisis_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.kaspersky_analisis_rx = None;
+                if let Dialogo::Kaspersky {
+                    vista, mensaje, ..
+                } = &mut self.dialogo
+                {
+                    match res {
+                        Ok((encontradas, msg)) => {
+                            *vista = encontradas;
+                            *mensaje = Some((true, msg));
+                        }
+                        Err(e) => *mensaje = Some((false, e)),
+                    }
+                }
+            }
+        }
+
+        if let Some(rx) = &self.archivo_rx {
+            if let Ok((destino, elegido)) = rx.try_recv() {
+                self.archivo_rx = None;
+                if let Some(ruta) = elegido.filter(|s| !s.is_empty()) {
+                    match destino {
+                        DestinoArchivo::Cuenta(clave) => {
+                            self.poner_icono(&clave, &ruta);
+                        }
+                        DestinoArchivo::Galeria(clave) => {
+                            let nombre = self
+                                .cuenta(&clave)
+                                .map(|x| x.nombre.clone())
+                                .unwrap_or_default();
+                            let pb = std::path::PathBuf::from(ruta);
+                            self.en_fondo_post(ctx, move || match galeria::rasterizar(&pb, 256) {
+                                Some(png) => ResultadoTarea {
+                                    resultado: Ok(tf("Icono de «{}» cambiado.", &[&nombre])),
+                                    post: Some(PostAccion::IconoListo {
+                                        clave,
+                                        ruta_png: png.display().to_string(),
+                                    }),
+                                },
+                                None => ResultadoTarea {
+                                    resultado: Err(t("No he podido preparar esa imagen.")),
+                                    post: None,
+                                },
+                            });
+                            if matches!(self.dialogo, Dialogo::Galeria { .. }) {
+                                self.dialogo = Dialogo::Ninguno;
+                            }
+                        }
+                        DestinoArchivo::Kaspersky => {
+                            if let Dialogo::Kaspersky { ruta: r, .. } = &mut self.dialogo {
+                                *r = ruta;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Ventana de la galería. Devuelve true si hay que cerrarla.
     fn ventana_galeria(&mut self, ctx: &egui::Context, clave: &str, buscar: &mut String) -> bool {
-        if let Some(rx) = &self.galeria_rx {
-            if let Ok(v) = rx.try_recv() { self.galeria = v; self.galeria_rx = None; }
-        }
         let mut lista: Vec<galeria::Candidato> = if buscar.trim().is_empty() {
             self.galeria.clone()
         } else {
             let q = buscar.trim().to_lowercase();
-            self.galeria.iter().filter(|x| x.nombre.to_lowercase().contains(&q)).cloned().collect()
+            self.galeria
+                .iter()
+                .filter(|x| x.nombre.to_lowercase().contains(&q))
+                .cloned()
+                .collect()
         };
         lista.extend(galeria::buscar_papirus(&self.papirus, buscar, 60));
-        let nombre = self.cuenta(clave).map(|x| x.nombre.clone()).unwrap_or_default();
+        let nombre = self
+            .cuenta(clave)
+            .map(|x| x.nombre.clone())
+            .unwrap_or_default();
         let mut cerrar = false;
+        let mut elegir_propia = false;
+        let mut abrir_importar = false;
         let mut elegido: Option<std::path::PathBuf> = None;
-        let mut presupuesto = 8;
-        egui::Window::new(tf("Más iconos para «{}»", &[&nombre])).collapsible(false).resizable(false)
-            .fixed_size(Vec2::new(620.0, 420.0)).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(buscar).hint_text(t("Buscar: steam, minecraft, gta, among us…")).desired_width(400.0)).request_focus();
-                if ui.button(t("Imagen propia…")).clicked() {
-                    if let Some(rp) = iconos::elegir_imagen() { elegido = Some(rp.into()); }
-                }
-                ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("Importar cuentas").clicked() {
-                    self.dialogo = Dialogo::Kaspersky {
-                        ruta: String::new(),
-                        mostrar_otras: false,
-                        vista: kaspersky::cargar_pendientes(),
-                        mensaje: None,
-                    };
-                }
-                if ui.button(t("Cerrar")).clicked() { cerrar = true; }
-            });
-            });
-            if self.galeria_rx.is_some() { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new(t("Buscando juegos y launchers en tu PC…")).color(c().tenue)); }); }
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let mut origenes: Vec<&'static str> = Vec::new();
-                for x in &lista { if !origenes.contains(&x.origen) { origenes.push(x.origen); } }
-                for o in origenes {
-                    ui.label(RichText::new(t(o)).strong().color(c().tenue));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                        for x in lista.iter().filter(|x| x.origen == o) {
-                            let tx = self.miniatura(ui.ctx(), &x.ruta, &mut presupuesto);
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(84.0, 92.0), Sense::click());
-                            if resp.hovered() { ui.painter().rect_filled(rect, 10.0, c().panel_hover); }
-                            let caja = egui::Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 34.0), Vec2::splat(56.0));
-                            match &tx {
-                                Some(tx) => { egui::Image::new((tx.id(), Vec2::splat(56.0))).rounding(10.0).paint_at(ui, caja); }
-                                None => { ui.painter().rect_filled(caja, 10.0, c().panel); }
-                            }
-                            let mut n = x.nombre.clone();
-                            if n.chars().count() > 12 { n = n.chars().take(11).collect::<String>() + "…"; }
-                            ui.painter().text(rect.center_bottom() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, n, FontId::proportional(11.5), c().texto);
-                            if resp.on_hover_text(&x.nombre).clicked() { elegido = Some(x.ruta.clone()); }
+        egui::Window::new(tf("Más iconos para «{}»", &[&nombre]))
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(620.0, 420.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(buscar)
+                            .hint_text(t("Buscar: steam, minecraft, gta, among us…"))
+                            .desired_width(400.0),
+                    )
+                    .request_focus();
+                    if ui
+                        .add_enabled(self.archivo_rx.is_none(), egui::Button::new(t("Imagen propia…")))
+                        .clicked()
+                    {
+                        elegir_propia = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Importar cuentas").clicked() {
+                            abrir_importar = true;
+                        }
+                        if ui.button(t("Cerrar")).clicked() {
+                            cerrar = true;
                         }
                     });
-                    ui.add_space(6.0);
+                });
+                if self.galeria_rx.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(t("Buscando juegos y launchers en tu PC…"))
+                                .color(c().tenue),
+                        );
+                    });
                 }
                 ui.add_space(4.0);
-                ui.label(RichText::new(t("¿Falta Ubisoft, Battle.net o EA? Su icono aparece aquí cuando su launcher está instalado (Wine, Heroic, Lutris o Bottles). Si no, usa «Imagen propia…».")).size(11.5).color(c().tenue));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut origenes: Vec<&'static str> = Vec::new();
+                        for x in &lista {
+                            if !origenes.contains(&x.origen) {
+                                origenes.push(x.origen);
+                            }
+                        }
+                        for o in origenes {
+                            ui.label(RichText::new(t(o)).strong().color(c().tenue));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                for x in lista.iter().filter(|x| x.origen == o) {
+                                    let tx = self.miniatura(ui.ctx(), &x.ruta);
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::new(84.0, 92.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(rect, 10.0, c().panel_hover);
+                                    }
+                                    let caja = egui::Rect::from_center_size(
+                                        rect.center_top() + Vec2::new(0.0, 34.0),
+                                        Vec2::splat(56.0),
+                                    );
+                                    match &tx {
+                                        Some(tx) => {
+                                            egui::Image::new((tx.id(), Vec2::splat(56.0)))
+                                                .rounding(10.0)
+                                                .paint_at(ui, caja);
+                                        }
+                                        None => {
+                                            ui.painter().rect_filled(caja, 10.0, c().panel);
+                                        }
+                                    }
+                                    let mut n = x.nombre.clone();
+                                    if n.chars().count() > 12 {
+                                        n = n.chars().take(11).collect::<String>() + "…";
+                                    }
+                                    ui.painter().text(
+                                        rect.center_bottom() - Vec2::new(0.0, 10.0),
+                                        Align2::CENTER_CENTER,
+                                        n,
+                                        FontId::proportional(11.5),
+                                        c().texto,
+                                    );
+                                    if resp.on_hover_text(&x.nombre).clicked() {
+                                        elegido = Some(x.ruta.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t("¿Falta Ubisoft, Battle.net o EA? Su icono aparece aquí cuando su launcher está instalado (Wine, Heroic, Lutris o Bottles). Si no, usa «Imagen propia…»."))
+                                .size(11.5)
+                                .color(c().tenue),
+                        );
+                    });
             });
-        });
+        if elegir_propia {
+            self.abrir_selector_archivo(ctx, DestinoArchivo::Galeria(clave.to_string()));
+        }
+        if abrir_importar {
+            self.abrir_kaspersky(ctx);
+            return false;
+        }
         if let Some(r) = elegido {
-            match galeria::rasterizar(&r, 256) {
-                Some(png) => { self.poner_icono(clave, &png.display().to_string()); self.aviso = Some((true, tf("Icono de «{}» cambiado.", &[&nombre]))); }
-                None => self.aviso = Some((false, t("No he podido preparar esa imagen."))),
-            }
+            let clave_bg = clave.to_string();
+            let nombre_bg = nombre;
+            self.en_fondo_post(ctx, move || match galeria::rasterizar(&r, 256) {
+                Some(png) => ResultadoTarea {
+                    resultado: Ok(tf("Icono de «{}» cambiado.", &[&nombre_bg])),
+                    post: Some(PostAccion::IconoListo {
+                        clave: clave_bg,
+                        ruta_png: png.display().to_string(),
+                    }),
+                },
+                None => ResultadoTarea {
+                    resultado: Err(t("No he podido preparar esa imagen.")),
+                    post: None,
+                },
+            });
             cerrar = true;
         }
         cerrar
     }
 
     fn poner_icono(&mut self, clave: &str, eleccion: &str) {
-        if eleccion == "inicial" { self.iconos.remove(clave); } else { self.iconos.insert(clave.to_string(), eleccion.to_string()); }
-        iconos::guardar(&self.iconos);
-        if eleccion != "inicial" && !eleccion.starts_with('/') && iconos::ruta_de(eleccion).is_none() {
-            self.aviso = Some((false, t("No encuentro ese juego instalado en este PC para sacar su icono.")));
+        if eleccion == "inicial" {
+            self.iconos.remove(clave);
+        } else {
+            self.iconos.insert(clave.to_string(), eleccion.to_string());
         }
+        let iconos = self.iconos.clone();
+        std::thread::spawn(move || iconos::guardar(&iconos));
+        self.texturas.clear();
+        self.texturas_pendientes.clear();
     }
 
-    fn en_fondo(&mut self, ctx: &egui::Context, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    fn en_fondo(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        self.en_fondo_post(ctx, move || ResultadoTarea {
+            resultado: f(),
+            post: None,
+        });
+    }
+
+    fn en_fondo_post(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce() -> ResultadoTarea + Send + 'static,
+    ) {
         let (tx, rx) = mpsc::channel();
         let cx = ctx.clone();
-        std::thread::spawn(move || { let _ = tx.send(f()); cx.request_repaint(); });
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            cx.request_repaint();
+        });
         self.tarea = Some(rx);
         self.aviso = Some((true, t("Cambiando de cuenta…")));
     }
 
     fn aviso_juego(&self) -> String {
         match self.plataforma {
-            Plataforma::Epic | Plataforma::Heroic => t("Cierra Fortnite (o el juego de Epic) antes de cambiar de cuenta."),
+            Plataforma::Epic | Plataforma::Heroic => {
+                t("Cierra Fortnite (o el juego de Epic) antes de cambiar de cuenta.")
+            }
             Plataforma::Steam => t("Cierra el juego de Steam antes de cambiar de cuenta."),
             Plataforma::Minecraft => t("Cierra Minecraft antes de cambiar de cuenta."),
         }
     }
 
     fn entrar_heroic(&mut self, ctx: &egui::Context, clave: String, abrir_despues: bool) {
-        if self.tarea.is_some() { return; }
-        let Some(h) = self.cuenta(&clave).and_then(|x| x.heroic.clone()) else { return; };
+        if self.tarea.is_some() {
+            return;
+        }
+        let Some(h) = self.cuenta(&clave).and_then(|x| x.heroic.clone()) else {
+            return;
+        };
         if h.active {
             self.aviso = Some((true, t("Esta cuenta ya está en uso.")));
             return;
         }
-        if procesos::otro_juego() {
-            self.aviso = Some((false, t("Cierra el otro juego de Epic antes de cambiar de cuenta.")));
+        if self.otro_juego_abierto {
+            self.aviso = Some((
+                false,
+                t("Cierra el otro juego de Epic antes de cambiar de cuenta."),
+            ));
             return;
         }
-        if procesos::abierto(procesos::Objetivo::Fortnite) {
+        if self.fortnite_abierto {
             let nombre = h.name.clone();
-            self.dialogo = Dialogo::CambiarCerrandoFortnite { clave, nombre, abrir_heroic: abrir_despues };
+            self.dialogo = Dialogo::CambiarCerrandoFortnite {
+                clave,
+                nombre,
+                abrir_heroic: abrir_despues,
+            };
             return;
         }
         let nombre = h.name;
@@ -498,23 +1162,40 @@ impl App {
     }
 
     fn entrar(&mut self, ctx: &egui::Context, clave: String) {
-        if self.tarea.is_some() { return; }
+        if self.tarea.is_some() {
+            return;
+        }
         if self.plataforma == Plataforma::Heroic {
             self.entrar_heroic(ctx, clave, true);
             return;
         }
         if self.plataforma == Plataforma::Epic {
-            if self.cuenta(&clave).is_some_and(|c|c.activa) {
-                self.aviso=Some((true,t("Esta cuenta ya está en uso.")));
+            if self.cuenta(&clave).is_some_and(|c| c.activa) {
+                self.aviso = Some((true, t("Esta cuenta ya está en uso.")));
                 return;
             }
-            if procesos::otro_juego() { self.aviso=Some((false,t("Cierra el otro juego de Epic antes de cambiar de cuenta."))); return; }
-            if procesos::abierto(procesos::Objetivo::Fortnite) {
-                let nombre=self.cuenta(&clave).map_or_else(||clave.clone(),|c|c.nombre.clone());
-                self.dialogo=Dialogo::CambiarCerrandoFortnite{clave,nombre,abrir_heroic:false};
+            if self.otro_juego_abierto {
+                self.aviso = Some((
+                    false,
+                    t("Cierra el otro juego de Epic antes de cambiar de cuenta."),
+                ));
                 return;
             }
-        } else if self.juego { self.aviso = Some((false, self.aviso_juego())); return; }
+            if self.fortnite_abierto {
+                let nombre = self
+                    .cuenta(&clave)
+                    .map_or_else(|| clave.clone(), |c| c.nombre.clone());
+                self.dialogo = Dialogo::CambiarCerrandoFortnite {
+                    clave,
+                    nombre,
+                    abrir_heroic: false,
+                };
+                return;
+            }
+        } else if self.juego {
+            self.aviso = Some((false, self.aviso_juego()));
+            return;
+        }
         if let Some(m) = self.cuenta(&clave).and_then(|x| x.mc.clone()) {
             self.en_fondo(ctx, move || minecraft::cambiar(&m));
             return;
@@ -634,21 +1315,31 @@ impl App {
                 if self.version_rx.is_some() { ui.spinner(); } else if ui.button(t("Buscar ahora")).clicked() { self.aviso = None; self.buscar_version(ctx); }
                 if ui.link("GitHub").clicked() { actualizar::abrir_url(&format!("https://github.com/{}", actualizar::REPO)); }
             });
-            if self.ajustes.tema == "sistema" && tema::del_sistema().is_none() {
+            if self.ajustes.tema == "sistema" && !self.tiene_tema_sistema {
                 ui.label(RichText::new(t("No encuentro colores del sistema (GTK o end4); uso el tema oscuro.")).size(11.5).color(c().aviso));
             }
             ui.add_space(6.0);
             if ui.button(t("Cerrar")).clicked() { cerrar = true; }
         });
         if self.ajustes != antes {
-            ajustes::guardar(&self.ajustes);
-            if self.ajustes.idioma != antes.idioma { i18n::poner(&self.ajustes.idioma); self.poner_fuentes(ctx); self.recargar(); }
-            if self.ajustes.tema != antes.tema || self.ajustes.acento != antes.acento { tema::aplicar(ctx, &self.ajustes.tema, &self.ajustes.acento); }
+            let aj = self.ajustes.clone();
+            std::thread::spawn(move || ajustes::guardar(&aj));
+            if self.ajustes.idioma != antes.idioma {
+                i18n::poner(&self.ajustes.idioma);
+                self.poner_fuentes(ctx);
+                self.recargar_async(ctx);
+            }
+            if self.ajustes.tema != antes.tema || self.ajustes.acento != antes.acento {
+                tema::aplicar(ctx, &self.ajustes.tema, &self.ajustes.acento);
+            }
         }
         cerrar
     }
+
     fn ventana_kaspersky(&mut self, ctx: &egui::Context) -> bool {
         let mut cerrar = false;
+        let mut elegir_archivo = false;
+        let mut analizar_ruta: Option<String> = None;
         let mut entrar: Option<(Plataforma, String, String)> = None;
         let (mut ruta, mut mostrar_otras, mut vista, mut mensaje) = match std::mem::replace(&mut self.dialogo, Dialogo::Ninguno) {
             Dialogo::Kaspersky { ruta, mostrar_otras, vista, mensaje } => (ruta, mostrar_otras, vista, mensaje),
@@ -658,22 +1349,20 @@ impl App {
             }
         };
 
-        let existentes_epic: Vec<String> = llavero::guardadas();
-        let existentes_steam: Vec<String> = steam::cuentas().into_iter().flat_map(|c| [c.cuenta, c.persona]).collect();
-        let existentes_mc: Vec<String> = minecraft::cuentas().into_iter().map(|c| c.nombre).collect();
+        let existentes = &self.kaspersky_existentes;
         let ya_esta = |cd: &kaspersky::CuentaDetectada| -> bool {
             let alias = cd.alias_sugerido().to_ascii_lowercase();
             let usr = cd.usuario.to_ascii_lowercase();
             match cd.plataforma {
-                kaspersky::PlataformaDetectada::Epic => existentes_epic.iter().any(|x| {
+                kaspersky::PlataformaDetectada::Epic => existentes.epic.iter().any(|x| {
                     let xl = x.to_ascii_lowercase();
                     xl == alias || xl == usr
                 }),
-                kaspersky::PlataformaDetectada::Steam => existentes_steam.iter().any(|x| {
+                kaspersky::PlataformaDetectada::Steam => existentes.steam.iter().any(|x| {
                     let xl = x.to_ascii_lowercase();
                     xl == alias || xl == usr
                 }),
-                kaspersky::PlataformaDetectada::Minecraft => existentes_mc.iter().any(|x| {
+                kaspersky::PlataformaDetectada::Minecraft => existentes.mc.iter().any(|x| {
                     let xl = x.to_ascii_lowercase();
                     xl == alias || xl == usr
                 }),
@@ -695,27 +1384,20 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut ruta).hint_text("export.txt / bitwarden.csv / bitwarden.json").desired_width(340.0));
-                    if ui.button("Elegir…").clicked() {
-                        let elegido = rfd::FileDialog::new()
-                            .set_title("Elegir exportación de Kaspersky o Bitwarden")
-                            .add_filter("Exportaciones", &["txt", "csv", "json"])
-                            .pick_file()
-                            .map(|p| p.display().to_string());
-                        if let Some(p) = elegido.filter(|s| !s.is_empty()) {
-                            ruta = p;
-                        }
+                    if ui
+                        .add_enabled(self.archivo_rx.is_none(), egui::Button::new("Elegir…"))
+                        .clicked()
+                    {
+                        elegir_archivo = true;
                     }
-                    if ui.button("Analizar").clicked() {
-                        match kaspersky::leer_archivo(std::path::Path::new(ruta.trim())) {
-                            Ok(encontradas) => {
-                                let n_sop = encontradas.iter().filter(|x| x.plataforma.soportada()).count();
-                                let n_tot = encontradas.len();
-                                let _ = kaspersky::guardar_pendientes(&encontradas);
-                                vista = encontradas;
-                                mensaje = Some((true, format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el archivo al terminar.")));
-                            }
-                            Err(e) => mensaje = Some((false, e)),
-                        }
+                    if ui
+                        .add_enabled(self.kaspersky_analisis_rx.is_none(), egui::Button::new("Analizar"))
+                        .clicked()
+                    {
+                        analizar_ruta = Some(ruta.trim().to_string());
+                    }
+                    if self.kaspersky_analisis_rx.is_some() || self.kaspersky_init_rx.is_some() {
+                        ui.spinner();
                     }
                 });
                 ui.checkbox(&mut mostrar_otras, "Mostrar también otras plataformas (solo informativo)");
@@ -766,7 +1448,10 @@ impl App {
                 });
                 if let Some(i) = quitar_idx {
                     vista.remove(i);
-                    let _ = kaspersky::guardar_pendientes(&vista);
+                    let copia = vista.clone();
+                    std::thread::spawn(move || {
+                        let _ = kaspersky::guardar_pendientes(&copia);
+                    });
                 }
                 ui.add_space(6.0);
                 if ui.button(t("Cerrar")).clicked() {
@@ -774,9 +1459,31 @@ impl App {
                 }
             });
 
+        if elegir_archivo {
+            self.abrir_selector_archivo(ctx, DestinoArchivo::Kaspersky);
+        }
+        if let Some(r) = analizar_ruta {
+            let (tx, rx) = mpsc::channel();
+            let cx = ctx.clone();
+            self.kaspersky_analisis_rx = Some(rx);
+            mensaje = Some((true, "Analizando archivo…".into()));
+            std::thread::spawn(move || {
+                let res = kaspersky::leer_archivo(std::path::Path::new(&r)).map(|encontradas| {
+                    let n_sop = encontradas.iter().filter(|x| x.plataforma.soportada()).count();
+                    let n_tot = encontradas.len();
+                    let _ = kaspersky::guardar_pendientes(&encontradas);
+                    (
+                        encontradas,
+                        format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el archivo al terminar."),
+                    )
+                });
+                let _ = tx.send(res);
+                cx.request_repaint();
+            });
+        }
         if let Some((pl, alias, usuario)) = entrar {
             ctx.copy_text(usuario.clone());
-            self.cambiar_plataforma(pl);
+            self.cambiar_plataforma(ctx, pl);
             self.aviso = Some((true, format!("Usuario copiado ({usuario}). Inicia sesión y 2FA en la ventana oficial.")));
             self.dialogo = Dialogo::Anadir(alias);
             return false;
@@ -793,50 +1500,24 @@ impl eframe::App for App {
         // Ganchos para pruebas y capturas.
         if std::env::var_os("JANO_ANADIR").is_some() { std::env::remove_var("JANO_ANADIR"); self.dialogo = Dialogo::Anadir(String::new()); }
         if std::env::var_os("JANO_AJUSTES").is_some() { std::env::remove_var("JANO_AJUSTES"); self.dialogo = Dialogo::Ajustes; }
-        if let Some(rx) = &self.tarea {
-            if let Ok(r) = rx.try_recv() {
-                self.aviso = Some(match r { Ok(m) => (true, m), Err(e) => (false, e) });
-                self.tarea = None;
-                self.inicio = None;
-                self.recargar();
-            }
-        }
-        if let Some(rx) = &self.version_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.version_rx = None;
-                match r {
-                    Ok(Some(v)) => self.version_nueva = Some(v),
-                    Ok(None) => if matches!(self.dialogo, Dialogo::Ajustes) { self.aviso = Some((true, t("Jano está al día."))); },
-                    Err(e) => if matches!(self.dialogo, Dialogo::Ajustes) { self.aviso = Some((false, e)); },
-                }
-            }
-        }
-        // Seguir el tema del sistema en vivo (cada 2 s mira si cambió).
+
+        self.drenar_canales(ctx);
+
+        // Sondeo de procesos y tema en segundo plano (cada 2.5 s, nunca bloqueando update()).
         let ahora = ctx.input(|i| i.time);
-        if ahora - self.ultima_mirada > 2.0 {
+        if ahora - self.ultima_mirada > 2.5 && self.sondeo_rx.is_none() && self.tarea.is_none() {
             self.ultima_mirada = ahora;
-            if self.plataforma == Plataforma::Epic && self.tarea.is_none() {
-                let antes = self.juego;
-                self.juego = cuentas::juego_abierto();
-                self.launcher = cuentas::launcher_abierto();
-                if antes && !self.juego && self.aviso.as_ref().is_some_and(|(_, texto)| *texto == self.aviso_juego()) {
-                    self.aviso = None;
-                }
-            } else if self.plataforma == Plataforma::Heroic && self.tarea.is_none() {
-                let antes = self.juego;
-                let mgr = heroic::HeroicManager::new();
-                self.juego = mgr.is_game_running();
-                self.launcher = mgr.is_running();
-                if antes && !self.juego && self.aviso.as_ref().is_some_and(|(_, texto)| *texto == self.aviso_juego()) {
-                    self.aviso = None;
-                }
-            }
-            if self.ajustes.tema == "sistema" {
-                let h = tema::huella();
-                if h != self.huella_tema { self.huella_tema = h; tema::aplicar(ctx, "sistema", &self.ajustes.acento); }
-            }
-            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            let plat = self.plataforma;
+            let (tx, rx) = mpsc::channel();
+            let cx = ctx.clone();
+            self.sondeo_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(sondear_estado_vivo(plat));
+                cx.request_repaint();
+            });
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
         }
+
         let ocupado = self.tarea.is_some();
         let p_ = c();
 
@@ -874,22 +1555,22 @@ impl eframe::App for App {
                         }
                     });
                 }
-                if let Some(pl) = elegida { self.cambiar_plataforma(pl); }
+                if let Some(pl) = elegida { self.cambiar_plataforma(ctx, pl); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("Ajustes")).clicked() { self.dialogo = Dialogo::Ajustes; }
                     if ui.button("Importar").on_hover_text("Importar cuentas desde Kaspersky (.txt) o Bitwarden (.csv / .json)").clicked() {
-                        self.dialogo = Dialogo::Kaspersky {
-                            ruta: String::new(),
-                            mostrar_otras: false,
-                            vista: kaspersky::cargar_pendientes(),
-                            mensaje: None,
-                        };
+                        self.abrir_kaspersky(ctx);
                     }
-                    if ui.add_enabled(!ocupado, egui::Button::new(t("Actualizar"))).clicked() { self.recargar(); self.aviso = None; }
+                    if ui.add_enabled(!ocupado && !self.recargando, egui::Button::new(t("Actualizar"))).clicked() {
+                        self.aviso = None;
+                        self.recargar_async(ctx);
+                    }
+                    if self.recargando {
+                        ui.spinner();
+                    }
                     ui.add_space(8.0);
                     let nombre = self.plataforma.nombre();
                     let (tx, col) = if self.launcher { (tf("{} abierto", &[nombre]), p_.ok) } else { (tf("{} cerrado", &[nombre]), p_.tenue) };
-                    // Con poco sitio (tres plataformas en ventana estrecha) solo el punto; el texto al pasar el ratón.
                     if ui.available_width() > 150.0 {
                         estado(ui, col, &tx);
                     } else {
@@ -906,7 +1587,7 @@ impl eframe::App for App {
             if let Some(v) = self.version_nueva.clone() {
                 ui.horizontal(|ui| {
                     estado(ui, p_.acento, &tf("Hay una versión nueva: {}", &[&v.etiqueta]));
-                    if actualizar::es_instalacion_sistema() {
+                    if self.instalacion_sistema {
                         ui.label(RichText::new(t("Actualízala con tu gestor de paquetes")).size(12.0).color(p_.tenue));
                     } else if ui.add_enabled(!ocupado, egui::Button::new(t("Instalar"))).clicked() {
                         let v2 = v.clone();
@@ -1022,8 +1703,11 @@ impl eframe::App for App {
         let mut anadir = false;
         let mut cambiar_icono: Option<(String, String)> = None;
         let mut abrir_galeria: Option<String> = None;
+        let mut elegir_icono_cuenta: Option<String> = None;
         let mut accion_fav: Option<String> = None;
         let mut accion_color: Option<(String, String)> = None;
+        let mut guardar_aqui_epic: Option<String> = None;
+        let mut guardar_aqui_heroic: Option<String> = None;
         egui::CentralPanel::default().frame(egui::Frame::none().fill(p_.fondo).inner_margin(18.0)).show(ctx, |ui| {
             if self.juego {
                 let txt = match self.plataforma {
@@ -1040,23 +1724,33 @@ impl eframe::App for App {
                 });
                 ui.add_space(12.0);
             }
-            if self.plataforma == Plataforma::Steam && !steam::instalado() {
+            if self.plataforma == Plataforma::Steam && !self.steam_instalado {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| { ui.label(RichText::new(t("Steam no está instalado en este PC")).size(19.0).strong()); });
                 return;
             }
-            if self.plataforma == Plataforma::Minecraft && !minecraft::instalado() {
+            if self.plataforma == Plataforma::Minecraft && !self.mc_instalado {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| { ui.label(RichText::new(t("Minecraft no está instalado en este PC (Prism Launcher o MultiMC)")).size(19.0).strong()); });
                 return;
             }
-            if self.plataforma == Plataforma::Heroic && !heroic::HeroicManager::new().is_installed() {
+            if self.plataforma == Plataforma::Heroic && !self.heroic_instalado {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| { ui.label(RichText::new(t("Heroic Games Launcher no está instalado en este PC")).size(19.0).strong()); });
                 return;
             }
+            if self.cuentas.is_empty() && self.recargando {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(t("Espera un momento…")).color(p_.tenue));
+                });
+                return;
+            }
             if self.cuentas.is_empty() {
-                ui.add_space(30.0);
+                let mut iniciar_epic_en_heroic: Option<String> = None;
+                ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(t("Aún no tienes cuentas guardadas")).size(19.0).strong());
                     ui.add_space(6.0);
@@ -1070,7 +1764,35 @@ impl eframe::App for App {
                             self.dialogo = Dialogo::Guardar(String::new());
                         }
                     }
+                    if self.plataforma == Plataforma::Heroic && !self.epic_para_heroic.is_empty() {
+                        ui.add_space(18.0);
+                        ui.label(RichText::new(t("Tus cuentas de Epic guardadas")).strong().size(14.0));
+                        ui.label(RichText::new(t("Heroic y Epic Games usan tokens distintos: inicia sesión una vez en Heroic con la cuenta que elijas y Jano la guardará sola.")).size(11.5).color(p_.tenue));
+                        ui.add_space(8.0);
+                        for nombre_epic in &self.epic_para_heroic {
+                            ui.horizontal(|ui| {
+                                ui.add_space((ui.available_width() - 320.0).max(0.0) / 2.0);
+                                ui.allocate_ui_with_layout(Vec2::new(190.0, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(nombre_epic).size(13.5));
+                                });
+                                if ui.add_enabled(!ocupado && !self.juego, egui::Button::new(t("Entrar en Heroic")).min_size(Vec2::new(124.0, 30.0))).clicked() {
+                                    iniciar_epic_en_heroic = Some(nombre_epic.clone());
+                                }
+                            });
+                        }
+                    }
                 });
+                if let Some(nombre) = iniciar_epic_en_heroic {
+                    let corte = Arc::new(AtomicBool::new(false));
+                    let (n2, c2) = (nombre.clone(), corte.clone());
+                    self.en_fondo(ctx, move || {
+                        let mgr = heroic::HeroicManager::new();
+                        let backup = mgr.begin_add_account()?;
+                        mgr.wait_and_save_new_account(&n2, backup.as_deref(), &c2)
+                    });
+                    self.aviso = Some((true, tf("Abriendo {} para iniciar sesión…", &[Plataforma::Heroic.nombre()])));
+                    self.inicio = Some((nombre, corte));
+                }
                 return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1102,8 +1824,8 @@ impl eframe::App for App {
                                     if ui.button(txt).clicked() { cambiar_icono = Some((clave.clone(), k.to_string())); ui.close_menu(); }
                                 }
                                 if ui.button(t("Más iconos (Steam, Ubisoft, juegos…)…")).clicked() { abrir_galeria = Some(clave.clone()); ui.close_menu(); }
-                                if ui.button(t("Elegir imagen…")).clicked() {
-                                    if let Some(rp) = iconos::elegir_imagen() { cambiar_icono = Some((clave.clone(), rp)); }
+                                if ui.add_enabled(self.archivo_rx.is_none(), egui::Button::new(t("Elegir imagen…"))).clicked() {
+                                    elegir_icono_cuenta = Some(clave.clone());
                                     ui.close_menu();
                                 }
                             });
@@ -1120,23 +1842,12 @@ impl eframe::App for App {
                                 });
                                 if ui.button(t("Por defecto")).clicked() { accion_color = Some((clave.clone(), String::new())); ui.close_menu(); }
                             });
-                            if es_epic && ui.button(t("Guardar aquí la sesión actual")).clicked() {
-                                self.aviso = Some(match cuentas::sesion_actual() {
-                                    Some(s) => match cuentas::guardar(clave, &s) { Ok(()) => (true, tf("Sesión actual guardada en «{}».", &[clave])), Err(e) => (false, e) },
-                                    None => (false, t("No hay ninguna sesión de Epic iniciada.")),
-                                });
+                            if es_epic && ui.add_enabled(!ocupado, egui::Button::new(t("Guardar aquí la sesión actual"))).clicked() {
+                                guardar_aqui_epic = Some(clave.clone());
                                 ui.close_menu();
                             }
-                            if es_heroic && ui.button(t("Guardar aquí la sesión actual")).clicked() {
-                                let name = clave.strip_prefix("heroic:").unwrap_or(clave);
-                                let mgr = heroic::HeroicManager::new();
-                                self.aviso = Some(match mgr.current_raw_session() {
-                                    Some(s) => match mgr.save_session(name, &s) {
-                                        Ok(_) => (true, tf("Sesión actual guardada en «{}».", &[name])),
-                                        Err(e) => (false, e),
-                                    },
-                                    None => (false, t("No hay ninguna sesión de Heroic iniciada.")),
-                                });
+                            if es_heroic && ui.add_enabled(!ocupado, egui::Button::new(t("Guardar aquí la sesión actual"))).clicked() {
+                                guardar_aqui_heroic = Some(clave.strip_prefix("heroic:").unwrap_or(clave).to_string());
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -1151,14 +1862,37 @@ impl eframe::App for App {
         });
         if let Some((n, e)) = cambiar_icono { self.poner_icono(&n, &e); }
         if let Some(n) = abrir_galeria { self.abrir_galeria(ctx, n); }
+        if let Some(clave) = elegir_icono_cuenta {
+            self.abrir_selector_archivo(ctx, DestinoArchivo::Cuenta(clave));
+        }
+        if let Some(clave) = guardar_aqui_epic {
+            self.en_fondo(ctx, move || match cuentas::sesion_actual() {
+                Some(s) => cuentas::guardar(&clave, &s)
+                    .map(|()| tf("Sesión actual guardada en «{}».", &[&clave])),
+                None => Err(t("No hay ninguna sesión de Epic iniciada.")),
+            });
+        }
+        if let Some(name) = guardar_aqui_heroic {
+            self.en_fondo(ctx, move || {
+                let mgr = heroic::HeroicManager::new();
+                match mgr.current_raw_session() {
+                    Some(s) => mgr
+                        .save_session(&name, &s)
+                        .map(|_| tf("Sesión actual guardada en «{}».", &[&name])),
+                    None => Err(t("No hay ninguna sesión de Heroic iniciada.")),
+                }
+            });
+        }
         if let Some(k) = accion_fav {
             if let Some(i) = self.ajustes.favoritas.iter().position(|x| *x == k) { self.ajustes.favoritas.remove(i); } else { self.ajustes.favoritas.push(k); }
-            ajustes::guardar(&self.ajustes);
-            self.recargar();
+            let aj = self.ajustes.clone();
+            std::thread::spawn(move || ajustes::guardar(&aj));
+            self.recargar_async(ctx);
         }
         if let Some((k, h)) = accion_color {
             if h.is_empty() { self.ajustes.colores.remove(&k); } else { self.ajustes.colores.insert(k, h); }
-            ajustes::guardar(&self.ajustes);
+            let aj = self.ajustes.clone();
+            std::thread::spawn(move || ajustes::guardar(&aj));
         }
         if let Some(n) = doble { self.seleccion = Some(n.clone()); self.entrar(ctx, n); }
         if anadir && !ocupado {
@@ -1334,6 +2068,7 @@ impl eframe::App for App {
             }
             Dialogo::Guardar(nombre) => {
                 let es_heroic = plataforma == Plataforma::Heroic;
+                let mut guardar_nombre: Option<String> = None;
                 egui::Window::new(t("Guardar la cuenta actual")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.label(if es_heroic {
                         t("¿Con qué nombre guardas la cuenta que tiene Heroic abierta ahora?")
@@ -1343,62 +2078,83 @@ impl eframe::App for App {
                     ui.add(egui::TextEdit::singleline(nombre).hint_text(t("p. ej. Pilahito"))).request_focus();
                     ui.horizontal(|ui| {
                         let intro = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if ui.button(t("Guardar")).clicked() || intro {
-                            self.aviso = Some(if es_heroic {
-                                match heroic::HeroicManager::new().save_current(nombre) {
-                                    Ok(_) => (true, tf("Cuenta guardada como «{}».", &[nombre.trim()])),
-                                    Err(e) => (false, e),
-                                }
-                            } else {
-                                match cuentas::sesion_actual() {
-                                    None => (false, t("No hay ninguna sesión de Epic iniciada para guardar.")),
-                                    Some(s) => match cuentas::guardar(nombre, &s) { Ok(()) => (true, tf("Cuenta guardada como «{}».", &[nombre.trim()])), Err(e) => (false, e) },
-                                }
-                            });
+                        if ui.add_enabled(!ocupado, egui::Button::new(t("Guardar"))).clicked() || (intro && !ocupado) {
+                            guardar_nombre = Some(nombre.clone());
                             cerrar = true;
                         }
                         if ui.button(t("Cancelar")).clicked() { cerrar = true; }
                     });
                 });
+                if let Some(n) = guardar_nombre {
+                    self.en_fondo(ctx, move || {
+                        let limpio = n.trim().to_string();
+                        if es_heroic {
+                            heroic::HeroicManager::new()
+                                .save_current(&n)
+                                .map(|_| tf("Cuenta guardada como «{}».", &[&limpio]))
+                        } else {
+                            match cuentas::sesion_actual() {
+                                None => Err(t("No hay ninguna sesión de Epic iniciada para guardar.")),
+                                Some(s) => cuentas::guardar(&n, &s)
+                                    .map(|()| tf("Cuenta guardada como «{}».", &[&limpio])),
+                            }
+                        }
+                    });
+                }
             }
             Dialogo::Renombrar { clave, nuevo } => {
+                let mut renombrar_a: Option<(String, String)> = None;
                 egui::Window::new(t("Renombrar cuenta")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(nuevo));
                     ui.horizontal(|ui| {
-                        if ui.button(t("Renombrar")).clicked() {
-                            if clave.starts_with("steam:") || clave.starts_with("mc:") {
-                                ajustes::poner_alias(clave, nuevo);
-                                self.aviso = Some((true, tf("Ahora se llama «{}».", &[nuevo.trim()])));
-                            } else if let Some(viejo) = clave.strip_prefix("heroic:") {
-                                let limpio = nuevo.trim().to_string();
-                                let nueva_clave = format!("heroic:{limpio}");
-                                self.aviso = Some(match heroic::HeroicManager::new().rename_account(viejo, &limpio) {
-                                    Ok(()) => {
-                                        if let Some(i) = self.iconos.remove(clave.as_str()) { self.iconos.insert(nueva_clave.clone(), i); iconos::guardar(&self.iconos); }
-                                        for f in self.ajustes.favoritas.iter_mut() { if f == clave { *f = nueva_clave.clone(); } }
-                                        if let Some(col) = self.ajustes.colores.remove(clave.as_str()) { self.ajustes.colores.insert(nueva_clave, col); }
-                                        ajustes::guardar(&self.ajustes);
-                                        (true, tf("Ahora se llama «{}».", &[&limpio]))
-                                    }
-                                    Err(e) => (false, e),
-                                });
-                            } else {
-                                self.aviso = Some(match cuentas::renombrar(clave, nuevo) {
-                                    Ok(()) => {
-                                        if let Some(i) = self.iconos.remove(clave.as_str()) { self.iconos.insert(nuevo.trim().to_string(), i); iconos::guardar(&self.iconos); }
-                                        for f in self.ajustes.favoritas.iter_mut() { if f == clave { *f = nuevo.trim().to_string(); } }
-                                        if let Some(col) = self.ajustes.colores.remove(clave.as_str()) { self.ajustes.colores.insert(nuevo.trim().to_string(), col); }
-                                        ajustes::guardar(&self.ajustes);
-                                        (true, tf("Ahora se llama «{}».", &[nuevo.trim()]))
-                                    }
-                                    Err(e) => (false, e),
-                                });
-                            }
+                        if ui.add_enabled(!ocupado, egui::Button::new(t("Renombrar"))).clicked() {
+                            renombrar_a = Some((clave.clone(), nuevo.clone()));
                             cerrar = true;
                         }
                         if ui.button(t("Cancelar")).clicked() { cerrar = true; }
                     });
                 });
+                if let Some((clave, nuevo)) = renombrar_a {
+                    let limpio = nuevo.trim().to_string();
+                    if clave.starts_with("steam:") || clave.starts_with("mc:") {
+                        self.en_fondo(ctx, move || {
+                            ajustes::poner_alias(&clave, &limpio);
+                            Ok(tf("Ahora se llama «{}».", &[&limpio]))
+                        });
+                    } else if let Some(viejo) = clave.strip_prefix("heroic:") {
+                        let viejo = viejo.to_string();
+                        let nueva_clave = format!("heroic:{limpio}");
+                        self.en_fondo_post(ctx, move || {
+                            match heroic::HeroicManager::new().rename_account(&viejo, &limpio) {
+                                Ok(()) => ResultadoTarea {
+                                    resultado: Ok(tf("Ahora se llama «{}».", &[&limpio])),
+                                    post: Some(PostAccion::RenombrarMeta {
+                                        vieja: clave,
+                                        nueva: nueva_clave,
+                                    }),
+                                },
+                                Err(e) => ResultadoTarea {
+                                    resultado: Err(e),
+                                    post: None,
+                                },
+                            }
+                        });
+                    } else {
+                        self.en_fondo_post(ctx, move || match cuentas::renombrar(&clave, &limpio) {
+                            Ok(()) => ResultadoTarea {
+                                resultado: Ok(tf("Ahora se llama «{}».", &[&limpio])),
+                                post: Some(PostAccion::RenombrarMeta {
+                                    vieja: clave,
+                                    nueva: limpio,
+                                }),
+                            },
+                            Err(e) => ResultadoTarea {
+                                resultado: Err(e),
+                                post: None,
+                            },
+                        });
+                    }
+                }
             }
             Dialogo::Borrar(clave) => {
                 let clave = clave.clone();
@@ -1422,7 +2178,7 @@ impl eframe::App for App {
                         ui.label(RichText::new(t("La cuenta de Epic no se borra; solo tendrás que volver a iniciar sesión para guardarla.")).size(12.0).color(c().tenue));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new(t("Sí, quitar")).color(c().peligro)).clicked() { confirmar = true; }
+                        if ui.add_enabled(!ocupado, egui::Button::new(RichText::new(t("Sí, quitar")).color(c().peligro))).clicked() { confirmar = true; }
                         if ui.button(t("Cancelar")).clicked() { cerrar = true; }
                     });
                 });
@@ -1434,19 +2190,38 @@ impl eframe::App for App {
                         let id = id.to_string();
                         self.en_fondo(ctx, move || steam::olvidar(&id).map(|_| t("Cuenta quitada de Steam.")));
                     } else if let Some(name) = clave.strip_prefix("heroic:") {
-                        self.aviso = Some(match heroic::HeroicManager::new().delete_account(name) {
-                            Ok(()) => (true, tf("Copia de «{}» borrada.", &[&nombre])),
-                            Err(e) => (false, e),
+                        let name = name.to_string();
+                        let nombre_bg = nombre;
+                        self.en_fondo(ctx, move || {
+                            heroic::HeroicManager::new()
+                                .delete_account(&name)
+                                .map(|()| tf("Copia de «{}» borrada.", &[&nombre_bg]))
                         });
                     } else {
-                        self.aviso = Some(match cuentas::borrar_copia(&clave) { Ok(()) => (true, tf("Copia de «{}» borrada.", &[&nombre])), Err(e) => (false, e) });
+                        let nombre_bg = nombre;
+                        self.en_fondo(ctx, move || {
+                            cuentas::borrar_copia(&clave)
+                                .map(|()| tf("Copia de «{}» borrada.", &[&nombre_bg]))
+                        });
                     }
                     cerrar = true;
                 }
             }
         }
-        if cerrar { self.dialogo = Dialogo::Ninguno; self.recargar(); }
-        if ocupado { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        if cerrar {
+            self.dialogo = Dialogo::Ninguno;
+        }
+        if ocupado
+            || self.recargando
+            || self.sondeo_rx.is_some()
+            || self.archivo_rx.is_some()
+            || !self.texturas_pendientes.is_empty()
+            || !self.miniatura_pendientes.is_empty()
+            || self.kaspersky_init_rx.is_some()
+            || self.kaspersky_analisis_rx.is_some()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
     }
 }
 

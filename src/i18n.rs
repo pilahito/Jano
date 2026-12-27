@@ -270,6 +270,9 @@ const TABLA: &[[&str; 4]] = &[
     ["Heroic ya estaba cerrado.", "Heroic was already closed.", "Heroic 已经关闭。", "Heroic पहले ही बंद था।"],
     ["Esta instalación está gestionada por el sistema. Actualiza Jano con tu gestor de paquetes.", "This installation is managed by the system. Update Jano with your package manager.", "此安装由系统管理。请使用你的包管理器更新 Jano。", "यह इंस्टॉलेशन सिस्टम द्वारा प्रबंधित है। अपने पैकेज मैनेजर से Jano अपडेट करें।"],
     ["Actualízala con tu gestor de paquetes", "Update it with your package manager", "请通过包管理器更新", "इसे अपने पैकेज मैनेजर से अपडेट करें"],
+    ["Tus cuentas de Epic guardadas", "Your saved Epic accounts", "你已保存的 Epic 账号", "आपके सहेजे गए Epic खाते"],
+    ["Entrar en Heroic", "Sign in to Heroic", "在 Heroic 中登录", "Heroic में साइन इन करें"],
+    ["Heroic y Epic Games usan tokens distintos: inicia sesión una vez en Heroic con la cuenta que elijas y Jano la guardará sola.", "Heroic and Epic Games use separate tokens: sign in once inside Heroic and Jano will save it automatically.", "Heroic 和 Epic Games 使用不同的令牌：在 Heroic 中登录一次，Jano 会自动保存。", "Heroic और Epic Games अलग-अलग टोकन उपयोग करते हैं: Heroic में एक बार साइन इन करें और Jano इसे अपने-आप सहेज लेगा।"],
 ];
 
 #[cfg(test)]

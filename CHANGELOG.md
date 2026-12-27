@@ -2,6 +2,16 @@
 
 Todos los cambios notables de Jano se documentan en este archivo.
 
+## [1.4.1]
+
+### Añadido
+- **Detección de Heroic antes del primer arranque** (`src/heroic/paths.rs`): detecta el binario `heroic` en `PATH`, instalaciones Flatpak y `Heroic.exe` en Windows aunque todavía no exista la carpeta de configuración.
+- **Acceso rápido desde cuentas Epic en Heroic**: la pestaña de Heroic muestra tus cuentas de Epic guardadas con botón **Entrar en Heroic** y aviso explicativo en `es`, `en`, `zh` y `hi`.
+
+### Corregido
+- **Interfaz 100% asíncrona (adiós «no responde» en Hyprland/Wayland)**: todas las operaciones bloqueantes (llavero `oo7`/D-Bus, sondeo periódico de procesos `/proc` y tema, selector de archivos `rfd::FileDialog`, cambio/cierre/renombrado/borrado de cuentas, carga de galería/iconos y ventana de Kaspersky/Bitwarden) se ejecutan ahora en hilos secundarios con canales `mpsc` y `ctx.request_repaint()`.
+- `abrir_selector_archivo` reutiliza `iconos::elegir_imagen()` para los filtros de imagen.
+
 ## [1.4.0]
 
 ### Añadido

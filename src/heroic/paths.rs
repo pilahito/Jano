@@ -170,6 +170,25 @@ pub fn detect_heroic_exe() -> Option<PathBuf> {
     find_heroic_exe_windows(local.as_deref(), pf.as_deref(), pf86.as_deref(), &uninstall)
 }
 
+#[cfg(not(target_os = "windows"))]
+fn binary_exists_in_path(name: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var).any(|dir| dir.join(name).is_file())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn flatpak_app_installed(home: &Path) -> bool {
+    Path::new("/var/lib/flatpak/app")
+        .join(FLATPAK_APP_ID)
+        .is_dir()
+        || home
+            .join(".local/share/flatpak/app")
+            .join(FLATPAK_APP_ID)
+            .is_dir()
+}
+
 pub fn detect() -> Option<HeroicPaths> {
     let env_override = std::env::var_os(ENV_HEROIC_CONFIG)
         .filter(|v| !v.is_empty())
@@ -179,7 +198,13 @@ pub fn detect() -> Option<HeroicPaths> {
         let appdata = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        resolve_windows(env_override.as_deref(), appdata.as_deref())
+        if let Some(p) = resolve_windows(env_override.as_deref(), appdata.as_deref()) {
+            return Some(p);
+        }
+        if detect_heroic_exe().is_some() {
+            return appdata.map(|a| HeroicPaths::from_dir(a.join("heroic"), HeroicKind::Native));
+        }
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -187,7 +212,28 @@ pub fn detect() -> Option<HeroicPaths> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
-        resolve_from(env_override.as_deref(), xdg.as_deref(), &home)
+        if let Some(p) = resolve_from(env_override.as_deref(), xdg.as_deref(), &home) {
+            return Some(p);
+        }
+        // Heroic instalado pero aún nunca abierto (sin carpeta ~/.config/heroic todavía).
+        if binary_exists_in_path("heroic", std::env::var_os("PATH").as_deref()) {
+            let native_base = xdg
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+                .unwrap_or_else(|| home.join(".config"));
+            return Some(HeroicPaths::from_dir(
+                native_base.join("heroic"),
+                HeroicKind::Native,
+            ));
+        }
+        if flatpak_app_installed(&home) {
+            return Some(HeroicPaths::from_dir(
+                home.join(".var/app")
+                    .join(FLATPAK_APP_ID)
+                    .join("config/heroic"),
+                HeroicKind::Flatpak,
+            ));
+        }
+        None
     }
 }
 
@@ -283,6 +329,17 @@ mod tests {
             find_heroic_exe_windows(Some(&root.join("local")), None, None, &[]),
             Some(exe)
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn detects_heroic_binary_in_path_before_first_launch() {
+        let root = temp_root("bin-path");
+        let bin = root.join("heroic");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        assert!(binary_exists_in_path("heroic", Some(root.as_os_str())));
+        assert!(!binary_exists_in_path("otro", Some(root.as_os_str())));
         let _ = fs::remove_dir_all(&root);
     }
 }
