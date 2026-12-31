@@ -89,6 +89,20 @@ enum Tipo {
 }
 
 #[cfg(target_os = "linux")]
+fn es_python_proton(exe: &str, args: &[&str]) -> bool {
+    let es_python = exe == "python"
+        || exe == "python3"
+        || exe
+            .strip_prefix("python3.")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    es_python
+        && args
+            .iter()
+            .take(3)
+            .any(|a| base_nombre(a).eq_ignore_ascii_case("proton"))
+}
+
+#[cfg(target_os = "linux")]
 fn tipo(exe: &str, args: &[&str]) -> Tipo {
     let exe = base_nombre(exe.strip_suffix(" (deleted)").unwrap_or(exe));
 
@@ -118,6 +132,22 @@ fn tipo(exe: &str, args: &[&str]) -> Tipo {
         })
     {
         return Tipo::MinecraftJuego;
+    }
+
+    if es_python_proton(exe, args) {
+        if args
+            .iter()
+            .any(|a| es_exe_fortnite(&base_nombre(a).to_ascii_lowercase()))
+        {
+            return Tipo::Fortnite;
+        }
+        if args
+            .iter()
+            .any(|a| a.starts_with("-epicapp=") || *a == "-epicapp")
+        {
+            return Tipo::OtroJuego;
+        }
+        return Tipo::Ninguno;
     }
 
     if !matches!(
@@ -161,10 +191,11 @@ fn leer(p: &Path) -> Tipo {
         return Tipo::Ninguno;
     }
     let args = String::from_utf8_lossy(&args);
-    tipo(
-        &exe.to_string_lossy(),
-        &args.split('\0').collect::<Vec<_>>(),
-    )
+    let filtrados: Vec<&str> = args.split('\0').filter(|s| !s.is_empty()).collect();
+    if filtrados.is_empty() {
+        return Tipo::Ninguno;
+    }
+    tipo(&exe.to_string_lossy(), &filtrados)
 }
 
 #[cfg(target_os = "linux")]
@@ -316,22 +347,78 @@ fn senal(fd: &OwnedFd, sig: i32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn lanzar_desacoplado_linux(cmd: &mut std::process::Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `libc::setsid()` es async-signal-safe (POSIX) y solo crea una nueva sesión
+    // en el proceso hijo antes de `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Duerme hasta `duracion` en tramos cortos para responder rápido a la cancelación o al cierre.
+/// Devuelve `true` si se activó `cancelar` durante la espera.
+pub fn dormir_cancelable(
+    duracion: std::time::Duration,
+    cancelar: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let fin = Instant::now() + duracion;
+    loop {
+        if cancelar.load(Ordering::Relaxed) {
+            return true;
+        }
+        let restante = fin.saturating_duration_since(Instant::now());
+        if restante.is_zero() {
+            return false;
+        }
+        std::thread::sleep(restante.min(Duration::from_millis(150)));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn esperar(fd: &OwnedFd, ms: i32) -> io::Result<bool> {
+    use std::time::{Duration, Instant};
+    let limite = Instant::now() + Duration::from_millis(ms.max(0) as u64);
     let mut d = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: `d` apunta a una estructura `pollfd` válida durante toda la llamada.
-    let r = unsafe { libc::poll(&mut d, 1, ms) };
-    if r < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(r > 0)
+    loop {
+        let restante = limite.saturating_duration_since(Instant::now());
+        let timeout_ms = restante.as_millis().min(i32::MAX as u128) as i32;
+        d.revents = 0;
+        // SAFETY: `d` apunta a una estructura `pollfd` válida durante toda la llamada.
+        let r = unsafe { libc::poll(&mut d, 1, timeout_ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) && Instant::now() < limite {
+                continue;
+            }
+            return Err(e);
+        }
+        return Ok(r > 0);
     }
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn detener(fd: &OwnedFd) -> io::Result<()> {
     senal(fd, libc::SIGTERM)?;
     if !esperar(fd, 1200)? {
@@ -344,15 +431,45 @@ fn detener(fd: &OwnedFd) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn esperar_salida_objetivo(o: Objetivo, limite_dur: std::time::Duration) -> bool {
+    use std::time::{Duration, Instant};
+    let limite = Instant::now() + limite_dur;
+    while abierto(o) && Instant::now() < limite {
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    !abierto(o)
+}
+
+#[cfg(target_os = "linux")]
 fn pedir_cierre_tipo(esperado: Tipo) -> io::Result<()> {
+    let mut primer_err: Option<io::Error> = None;
+    let mut enviados = 0usize;
     for (pid, p) in lista().filter(|(_, p)| leer(p) == esperado) {
         let fd = match abrir_fd(pid) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                if primer_err.is_none() {
+                    primer_err = Some(e);
+                }
+                continue;
+            }
         };
         if leer(&p) == esperado {
-            senal(&fd, libc::SIGTERM)?;
+            match senal(&fd, libc::SIGTERM) {
+                Ok(()) => enviados += 1,
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(e) => {
+                    if primer_err.is_none() {
+                        primer_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    if enviados == 0 {
+        if let Some(e) = primer_err {
+            return Err(e);
         }
     }
     Ok(())
@@ -376,18 +493,35 @@ pub fn pedir_cierre_minecraft() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn cerrar(o: Objetivo) -> Result<String, String> {
     use crate::i18n::tf;
-    let mut vistos = 0;
+    use std::time::Duration;
+    let mut fds: Vec<(PathBuf, OwnedFd)> = Vec::new();
     for (pid, p) in lista().filter(|(_, p)| coincide(o, leer(p))) {
         let fd = match abrir_fd(pid) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
-            Err(_) => return Err(tf("No se pudo cerrar {} de forma segura.", &[o.nombre()])),
+            Err(_) => continue,
         };
-        if !coincide(o, leer(&p)) {
-            continue;
+        if coincide(o, leer(&p)) {
+            let _ = senal(&fd, libc::SIGTERM);
+            fds.push((p, fd));
         }
-        vistos += 1;
-        detener(&fd).map_err(|_| tf("No se pudo cerrar {} de forma segura.", &[o.nombre()]))?;
+    }
+    let vistos = fds.len();
+    if vistos > 0 && !esperar_salida_objetivo(o, Duration::from_millis(1500)) {
+        for (p, fd) in &fds {
+            if coincide(o, leer(p)) {
+                let _ = senal(fd, libc::SIGKILL);
+            }
+        }
+        // Capturar también cualquier proceso hijo nuevo coincidente que haya aparecido.
+        for (pid, p) in lista().filter(|(_, p)| coincide(o, leer(p))) {
+            if let Ok(fd) = abrir_fd(pid) {
+                if coincide(o, leer(&p)) {
+                    let _ = senal(&fd, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = esperar_salida_objetivo(o, Duration::from_millis(2500));
     }
     if abierto(o) {
         return Err(tf("{} sigue abierto.", &[o.nombre()]));
@@ -775,7 +909,51 @@ mod tests {
             tipo("/usr/bin/java", &["-jar", "net.minecraft.client.main.Main"]),
             Tipo::MinecraftJuego
         );
+        assert_eq!(
+            tipo(
+                "/usr/bin/python3.14",
+                &[
+                    "python3",
+                    "/home/u/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton/proton",
+                    "waitforexitandrun",
+                    "/mnt/velocidad/Juegos/Fortnite/FortniteGame/Binaries/Win64/FortniteBootstrapper.exe",
+                ]
+            ),
+            Tipo::Fortnite
+        );
+        assert_eq!(
+            tipo(
+                "/usr/bin/python3.14",
+                &[
+                    "python3",
+                    "/home/u/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton/proton",
+                    "waitforexitandrun",
+                    "/mnt/juegos/Otro/Juego.exe",
+                    "-epicapp=Demo",
+                ]
+            ),
+            Tipo::OtroJuego
+        );
+        assert_eq!(
+            tipo(
+                "/home/u/GE-Proton/files/lib/wine/i386-unix/wine64-preloader",
+                &[r"Z:\mnt\velocidad\Juegos\Fortnite\Engine\Binaries\Win64\CrashReportClient.exe"]
+            ),
+            Tipo::Ninguno
+        );
         assert_eq!(tipo("/bin/sh", &["-c", "prismlauncher"]), Tipo::Ninguno);
+    }
+
+    #[test]
+    fn dormir_cancelable_responde_de_inmediato() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let flag = AtomicBool::new(true);
+        let t0 = Instant::now();
+        assert!(dormir_cancelable(Duration::from_secs(5), &flag));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!dormir_cancelable(Duration::from_millis(20), &flag));
     }
 
     #[cfg(target_os = "linux")]

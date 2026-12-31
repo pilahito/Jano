@@ -40,6 +40,30 @@ const ROCKET_SVG: &[&str] = &[
     "/usr/share/icons/Papirus/48x48/apps/rocket-league.svg",
 ];
 
+/// Directorio temporal único por operación que se borra automáticamente al salir (incluso ante errores).
+pub struct DirTemporal(pub PathBuf);
+
+impl DirTemporal {
+    pub fn nuevo(prefijo: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let ruta = std::env::temp_dir().join(format!(
+            "{prefijo}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&ruta);
+        let _ = std::fs::create_dir_all(&ruta);
+        Self(ruta)
+    }
+}
+
+impl Drop for DirTemporal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Ruta PNG del icono de un juego, preparándolo la primera vez. None si el juego no está en el PC.
 pub fn icono_juego(clave: &str) -> Option<PathBuf> {
     let destino = carpeta().join("iconos").join(format!("{clave}.png"));
@@ -49,14 +73,13 @@ pub fn icono_juego(clave: &str) -> Option<PathBuf> {
     match clave {
         "fortnite" => {
             let exe = fortnite_exe()?;
-            let tmp = std::env::temp_dir().join(format!("jano-fn-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&tmp);
-            Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", tmp.display())).arg(exe).arg(".rsrc/*/ICON/*")
+            let tmp = DirTemporal::nuevo("jano-fn");
+            Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", tmp.0.display())).arg(exe).arg(".rsrc/*/ICON/*")
                 .stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
             // El icono grande (256 px) viene como PNG sin extensión: se elige el PNG más pesado.
-            let mejor = buscar_png(&tmp).into_iter().max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))?;
-            std::fs::copy(&mejor, &destino).ok()?;
-            let _ = std::fs::remove_dir_all(&tmp);
+            let mejor = buscar_png(&tmp.0).into_iter().max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))?;
+            let bytes = std::fs::read(&mejor).ok()?;
+            crate::ajustes::escribir_atomico(&destino, &bytes).ok()?;
             Some(destino)
         }
         "rocket-league" => {
@@ -94,9 +117,18 @@ pub fn cargar() -> HashMap<String, String> {
     m.into_iter().map(|(k, v)| (k, v.replace("/.config/cuentas-epic/", "/.config/jano/"))).collect()
 }
 
+fn candado_iconos() -> std::sync::MutexGuard<'static, ()> {
+    static CANDADO: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    CANDADO
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn guardar(m: &HashMap<String, String>) {
-    if let Ok(t) = serde_json::to_string_pretty(m) {
-        let _ = std::fs::write(carpeta().join("iconos.json"), t);
+    let _g = candado_iconos();
+    if let Ok(t) = serde_json::to_vec_pretty(m) {
+        let _ = crate::ajustes::escribir_atomico(&carpeta().join("iconos.json"), &t);
     }
 }
 
@@ -155,7 +187,11 @@ pub fn decodificar(ruta: &Path) -> Option<eframe::egui::ColorImage> {
             pixmap.data(),
         ));
     }
-    let img = image::open(ruta).ok()?.thumbnail(256, 256).to_rgba8();
+    let reader = image::ImageReader::open(ruta)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let img = reader.decode().ok()?.thumbnail(256, 256).to_rgba8();
     let (w, h) = img.dimensions();
     Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw()))
 }
@@ -163,6 +199,19 @@ pub fn decodificar(ruta: &Path) -> Option<eframe::egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dir_temporal_es_unico_y_se_limpia() {
+        let a = DirTemporal::nuevo("jano-test");
+        let b = DirTemporal::nuevo("jano-test");
+        assert_ne!(a.0, b.0);
+        let ruta_a = a.0.clone();
+        let ruta_b = b.0.clone();
+        assert!(ruta_a.is_dir() && ruta_b.is_dir());
+        drop(a);
+        drop(b);
+        assert!(!ruta_a.exists() && !ruta_b.exists());
+    }
 
     #[test]
     fn rasteriza_svg_en_memoria() {

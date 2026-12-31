@@ -314,15 +314,9 @@ fn abrir_launcher() -> Result<Arranque, String> {
             .stderr(Stdio::null())
             .status();
         if !solicitar.is_ok_and(|s| s.success()) {
-            Command::new("setsid")
-                .args(["-f", "EpicGamesLauncher"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .ok()
-                .filter(|s| s.success())
-                .ok_or_else(|| t("No se pudo iniciar Epic Games Launcher."))?;
+            let mut cmd = Command::new("EpicGamesLauncher");
+            crate::procesos::lanzar_desacoplado_linux(&mut cmd)
+                .map_err(|_| t("No se pudo iniciar Epic Games Launcher."))?;
         }
         let limite = Instant::now() + Duration::from_secs(9);
         loop {
@@ -599,7 +593,11 @@ pub fn esperar_y_guardar(
                 };
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        if crate::procesos::dormir_cancelable(Duration::from_secs(2), cancelar) {
+            return Err(t(
+                "Inicio de sesión cancelado. Si ya habías entrado, pulsa «Guardar la cuenta actual».",
+            ));
+        }
     }
     Err(t(
         "Pasaron 15 minutos sin iniciar sesión. Vuelve a intentarlo.",

@@ -153,15 +153,35 @@ fn cerrar() -> Result<(), String> {
     if !abierto() { return Ok(()); }
     #[cfg(windows)]
     if let Some(exe) = carpeta().map(|c| c.join("steam.exe")).filter(|p| p.exists()) {
-        let _ = Command::new(exe).arg("-shutdown").stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        if let Ok(mut child) = Command::new(exe).arg("-shutdown").stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            std::thread::spawn(move || { let _ = child.wait(); });
+        }
     }
     #[cfg(not(windows))]
-    let _ = Command::new("steam").arg("-shutdown").stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    {
+        let es_flatpak = carpeta()
+            .is_some_and(|p| p.to_string_lossy().contains("com.valvesoftware.Steam"));
+        let mut cmd = if es_flatpak {
+            let mut c = Command::new("flatpak");
+            c.args(["run", "com.valvesoftware.Steam", "-shutdown"]);
+            c
+        } else {
+            let mut c = Command::new("steam");
+            c.arg("-shutdown");
+            c
+        };
+        if let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            std::thread::spawn(move || { let _ = child.wait(); });
+        }
+    }
     let inicio = Instant::now();
-    while abierto() && inicio.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(400)); }
+    while abierto() && inicio.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(300)); }
     if abierto() {
         let _ = crate::procesos::pedir_cierre_steam();
-        std::thread::sleep(Duration::from_secs(3));
+        let limite = Instant::now() + Duration::from_secs(5);
+        while abierto() && Instant::now() < limite {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     if abierto() { Err(t("No he podido cerrar Steam. Ciérralo a mano y vuelve a intentarlo.")) } else { Ok(()) }
 }
@@ -184,11 +204,17 @@ fn abrir() {
 fn abrir() {
     let es_flatpak = carpeta()
         .is_some_and(|p| p.to_string_lossy().contains("com.valvesoftware.Steam"));
-    if es_flatpak {
-        let _ = Command::new("setsid").args(["-f", "flatpak", "run", "com.valvesoftware.Steam"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut cmd = if es_flatpak {
+        let mut c = Command::new("flatpak");
+        c.args(["run", "com.valvesoftware.Steam"]);
+        c
     } else {
-        let _ = Command::new("setsid").args(["-f", "steam"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    }
+        Command::new("steam")
+    };
+    #[cfg(target_os = "linux")]
+    let _ = crate::procesos::lanzar_desacoplado_linux(&mut cmd);
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
 /// Escritura atómica con respaldo `.bak` del último estado válido.
@@ -275,7 +301,9 @@ pub fn esperar_nueva(antes: &[String], cancelar: &std::sync::atomic::AtomicBool)
     while inicio.elapsed() < Duration::from_secs(15 * 60) {
         if cancelar.load(std::sync::atomic::Ordering::Relaxed) { return Err(t("Inicio de sesión cancelado.")); }
         if let Some(c) = cuentas().into_iter().find(|c| !antes.contains(&c.id)) { return Ok(c); }
-        std::thread::sleep(Duration::from_secs(2));
+        if crate::procesos::dormir_cancelable(Duration::from_secs(2), cancelar) {
+            return Err(t("Inicio de sesión cancelado."));
+        }
     }
     Err(t("Pasaron 15 minutos sin iniciar sesión. Vuelve a intentarlo."))
 }

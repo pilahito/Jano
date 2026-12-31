@@ -106,12 +106,15 @@ pub fn escanear() -> Vec<Candidato> {
         }
     }
 
-    // Heroic y Lutris (portadas e iconos que ya guardaron).
+    // Heroic y Lutris (portadas e iconos que ya guardaron, incluidos archivos sin extensión en Heroic).
     for (dir, origen) in [(h.join(".config/heroic/icons"), "Heroic"), (h.join(".config/heroic/images-cache"), "Heroic"),
+        (h.join(".var/app/com.heroicgameslauncher.hgl/config/heroic/images-cache"), "Heroic"),
         (h.join(".local/share/lutris/coverart"), "Lutris"), (h.join(".cache/lutris/coverart"), "Lutris")] {
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten().take(200) {
             let p = e.path();
-            if es_imagen(&p) { v.push(Candidato { nombre: bonito(&p), origen, ruta: p }); }
+            if es_imagen(&p) || (p.extension().is_none() && p.is_file() && crate::fondos::es_archivo_imagen_por_firma(&p)) {
+                v.push(Candidato { nombre: bonito(&p), origen, ruta: p });
+            }
         }
     }
 
@@ -144,12 +147,11 @@ fn buscar_exes(d: &Path, prof: usize, out: &mut Vec<(String, PathBuf)>) {
 fn icono_de_exe(exe: &Path, nombre: &str) -> Option<PathBuf> {
     let destino = crate::iconos::carpeta().join("iconos").join(format!("exe-{}.png", nombre.to_lowercase().replace([' ', '.'], "-")));
     if destino.exists() { return Some(destino); }
-    let tmp = std::env::temp_dir().join(format!("jano-exe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", tmp.display())).arg(exe).arg(".rsrc/*/ICON/*")
+    let tmp = crate::iconos::DirTemporal::nuevo("jano-exe");
+    Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", tmp.0.display())).arg(exe).arg(".rsrc/*/ICON/*")
         .stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
     let mut pngs = Vec::new();
-    let mut pila = vec![tmp.clone()];
+    let mut pila = vec![tmp.0.clone()];
     while let Some(x) = pila.pop() {
         for e in std::fs::read_dir(&x).into_iter().flatten().flatten() {
             let p = e.path();
@@ -157,8 +159,8 @@ fn icono_de_exe(exe: &Path, nombre: &str) -> Option<PathBuf> {
         }
     }
     let mejor = pngs.into_iter().max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))?;
-    std::fs::copy(&mejor, &destino).ok()?;
-    let _ = std::fs::remove_dir_all(&tmp);
+    let bytes = std::fs::read(&mejor).ok()?;
+    crate::ajustes::escribir_atomico(&destino, &bytes).ok()?;
     Some(destino)
 }
 

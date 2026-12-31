@@ -10,6 +10,7 @@ mod actualizar;
 mod ajustes;
 mod cli;
 mod cuentas;
+mod fondos;
 mod galeria;
 mod heroic;
 mod i18n;
@@ -27,8 +28,8 @@ mod win;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
 use i18n::{t, tf};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use tema::c;
 
@@ -119,6 +120,7 @@ enum DestinoArchivo {
     Cuenta(String),
     Galeria(String),
     Kaspersky,
+    Fondo,
 }
 
 enum PostAccion {
@@ -141,6 +143,62 @@ struct CacheExistentes {
 type GaleriaPayload = (Vec<galeria::Candidato>, Vec<String>);
 type KasperskyInitPayload = (Vec<kaspersky::CuentaDetectada>, CacheExistentes);
 type KasperskyAnalisisPayload = Result<(Vec<kaspersky::CuentaDetectada>, String), String>;
+
+const MAX_WORKERS_IMAGEN: usize = 4;
+
+fn registrar_error_log(texto: &str) {
+    use std::io::Write;
+    let ruta = ajustes::carpeta().join("ultimo-error.log");
+    let limite = 64 * 1024;
+    let mut archivo = if std::fs::metadata(&ruta).is_ok_and(|m| m.len() > limite) {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&ruta)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ruta)
+    };
+    if let Ok(ref mut f) = archivo {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {texto}");
+    }
+}
+
+fn instalar_panic_hook() {
+    let previo = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let hilo = std::thread::current()
+            .name()
+            .unwrap_or("sin-nombre")
+            .to_string();
+        registrar_error_log(&format!("PANIC en hilo '{hilo}': {info}"));
+        previo(info);
+    }));
+}
+
+fn ejecutar_seguro<T>(etiqueta: &str, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(p) => {
+            let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "error interno".to_string()
+            };
+            registrar_error_log(&format!("Fallo capturado en '{etiqueta}': {msg}"));
+            None
+        }
+    }
+}
 
 /// Colores para el acento de la app y el avatar de cada cuenta.
 const COLORES: [(&str, &str); 6] = [
@@ -168,6 +226,7 @@ enum Dialogo {
     ForzarCierreHeroic,
     CambiarCerrandoFortnite { clave: String, nombre: String, abrir_heroic: bool },
     Galeria { cuenta: String, buscar: String },
+    Fondos { buscar: String },
     Anadir(String),
     Ajustes,
     Kaspersky { ruta: String, mostrar_otras: bool, vista: Vec<kaspersky::CuentaDetectada>, mensaje: Option<(bool, String)> },
@@ -209,6 +268,15 @@ struct App {
     miniatura_pendientes: HashSet<std::path::PathBuf>,
     miniatura_tx: Sender<(std::path::PathBuf, Option<egui::ColorImage>)>,
     miniatura_rx: Receiver<(std::path::PathBuf, Option<egui::ColorImage>)>,
+    fondos_lista: Vec<fondos::FondoJuego>,
+    fondos_rx: Option<Receiver<Vec<fondos::FondoJuego>>>,
+    fondo_actual: Option<(std::path::PathBuf, String)>,
+    fondo_textura: Option<egui::TextureHandle>,
+    fondo_img_rx: Option<Receiver<(std::path::PathBuf, Option<egui::ColorImage>)>>,
+    fondo_ultimo_cambio: f64,
+    img_en_vuelo: Arc<AtomicUsize>,
+    hilos_cierre: Vec<std::thread::JoinHandle<()>>,
+    cierre_iniciado: bool,
     kaspersky_existentes: CacheExistentes,
     kaspersky_init_rx: Option<Receiver<KasperskyInitPayload>>,
     kaspersky_analisis_rx: Option<Receiver<KasperskyAnalisisPayload>>,
@@ -534,6 +602,15 @@ impl App {
             miniatura_pendientes: HashSet::new(),
             miniatura_tx,
             miniatura_rx,
+            fondos_lista: Vec::new(),
+            fondos_rx: None,
+            fondo_actual: None,
+            fondo_textura: None,
+            fondo_img_rx: None,
+            fondo_ultimo_cambio: 0.0,
+            img_en_vuelo: Arc::new(AtomicUsize::new(0)),
+            hilos_cierre: Vec::new(),
+            cierre_iniciado: false,
             kaspersky_existentes: CacheExistentes::default(),
             kaspersky_init_rx: None,
             kaspersky_analisis_rx: None,
@@ -550,7 +627,64 @@ impl App {
         }
         // Primera carga y sondeo en segundo plano para nunca bloquear el arranque en Wayland.
         a.recargar_async(&cc.egui_ctx);
+        match a.ajustes.fondo_modo.as_str() {
+            "aleatorio" => a.escanear_fondos_async(&cc.egui_ctx),
+            "juego" | "imagen" if !a.ajustes.fondo_ruta.trim().is_empty() => {
+                let ruta = std::path::PathBuf::from(a.ajustes.fondo_ruta.trim());
+                let nombre = ruta
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                a.cargar_fondo_ruta_async(&cc.egui_ctx, ruta, nombre);
+            }
+            _ => {}
+        }
         a
+    }
+
+    fn guardar_en_fondo(&mut self, etiqueta: &'static str, f: impl FnOnce() + Send + 'static) {
+        self.hilos_cierre.retain(|h| !h.is_finished());
+        let h = std::thread::spawn(move || {
+            let _ = ejecutar_seguro(etiqueta, f);
+        });
+        self.hilos_cierre.push(h);
+    }
+
+    fn guardar_ajustes_async(&mut self) {
+        let aj = self.ajustes.clone();
+        self.guardar_en_fondo("ajustes::guardar", move || ajustes::guardar(&aj));
+    }
+
+    fn guardar_iconos_async(&mut self) {
+        let iconos = self.iconos.clone();
+        self.guardar_en_fondo("iconos::guardar", move || iconos::guardar(&iconos));
+    }
+
+    fn finalizar_limpio(&mut self) {
+        if self.cierre_iniciado {
+            return;
+        }
+        self.cierre_iniciado = true;
+        if let Some((_, corte)) = &self.inicio {
+            corte.store(true, Ordering::Relaxed);
+        }
+        // Esperar brevemente a que terminen los guardados pendientes y la restauración
+        // de respaldo temporal de Heroic (si había un inicio de sesión cancelado).
+        let limite = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        while !self.hilos_cierre.is_empty() && std::time::Instant::now() < limite {
+            let mut pendientes = Vec::new();
+            for h in self.hilos_cierre.drain(..) {
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    pendientes.push(h);
+                }
+            }
+            self.hilos_cierre = pendientes;
+            if !self.hilos_cierre.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
     }
 
     /// Carga las fuentes de chino o hindi solo cuando hacen falta (una vez cargadas se quedan).
@@ -570,7 +704,9 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let cx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(actualizar::buscar());
+            if let Some(res) = ejecutar_seguro("actualizar::buscar", actualizar::buscar) {
+                let _ = tx.send(res);
+            }
             cx.request_repaint();
         });
         self.version_rx = Some(rx);
@@ -587,8 +723,9 @@ impl App {
         self.recarga_rx = Some(rx);
         self.recargando = true;
         std::thread::spawn(move || {
-            let snap = cargar_snapshot(plat, fav);
-            let _ = tx.send((gen, snap));
+            if let Some(snap) = ejecutar_seguro("cargar_snapshot", || cargar_snapshot(plat, fav)) {
+                let _ = tx.send((gen, snap));
+            }
             cx.request_repaint();
         });
     }
@@ -620,10 +757,7 @@ impl App {
         self.aviso = None;
         self.cuentas.clear();
         self.ajustes.plataforma = p.clave().into();
-        let aj = self.ajustes.clone();
-        std::thread::spawn(move || {
-            ajustes::guardar(&aj);
-        });
+        self.guardar_ajustes_async();
         self.recargar_async(ctx);
     }
 
@@ -631,27 +765,45 @@ impl App {
         self.cuentas.iter().find(|c| c.clave == clave)
     }
 
-    /// Textura del icono de una cuenta: cargada de forma asíncrona para no bloquear el frame.
+    /// Textura del icono de una cuenta: cargada de forma asíncrona con límite de concurrencia.
     fn textura(&mut self, ctx: &egui::Context, clave: &str) -> Option<egui::TextureHandle> {
         let eleccion = self.iconos.get(clave).cloned().unwrap_or_default();
         let llave = format!("{clave}|{eleccion}");
         if let Some(tx) = self.texturas.get(&llave) {
             return tx.clone();
         }
-        if self.texturas_pendientes.insert(llave.clone()) {
-            let clave_bg = clave.to_string();
-            let eleccion_bg = eleccion;
-            let llave_bg = llave.clone();
-            let tx = self.textura_tx.clone();
-            let cx = ctx.clone();
-            std::thread::spawn(move || {
+        if self.texturas_pendientes.contains(&llave) {
+            return None;
+        }
+        if self.img_en_vuelo.load(Ordering::Relaxed) >= MAX_WORKERS_IMAGEN {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            return None;
+        }
+        self.texturas_pendientes.insert(llave.clone());
+        let clave_bg = clave.to_string();
+        let eleccion_bg = eleccion;
+        let llave_bg = llave;
+        let tx = self.textura_tx.clone();
+        let cx = ctx.clone();
+        let contador = self.img_en_vuelo.clone();
+        contador.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _g = Guard(contador);
+            let img = ejecutar_seguro("textura", || {
                 let ruta = iconos::ruta_de(&eleccion_bg)
                     .or_else(|| clave_bg.strip_prefix("steam:").and_then(steam::avatar));
-                let img = ruta.and_then(|p| iconos::decodificar(&p));
-                let _ = tx.send((llave_bg, img));
-                cx.request_repaint();
-            });
-        }
+                ruta.and_then(|p| iconos::decodificar(&p))
+            })
+            .flatten();
+            let _ = tx.send((llave_bg, img));
+            cx.request_repaint();
+        });
         None
     }
 
@@ -660,9 +812,11 @@ impl App {
             let (tx, rx) = mpsc::channel();
             let cx = ctx.clone();
             std::thread::spawn(move || {
-                let cands = galeria::escanear();
-                let pap = galeria::todos_papirus();
-                let _ = tx.send((cands, pap));
+                if let Some(res) = ejecutar_seguro("galeria::escanear", || {
+                    (galeria::escanear(), galeria::todos_papirus())
+                }) {
+                    let _ = tx.send(res);
+                }
                 cx.request_repaint();
             });
             self.galeria_rx = Some(rx);
@@ -678,16 +832,107 @@ impl App {
             return tx.clone();
         }
         let pb = ruta.to_path_buf();
-        if self.miniatura_pendientes.insert(pb.clone()) {
-            let tx = self.miniatura_tx.clone();
-            let cx = ctx.clone();
-            std::thread::spawn(move || {
-                let img = galeria::rasterizar(&pb, 96).and_then(|p| iconos::decodificar(&p));
-                let _ = tx.send((pb, img));
-                cx.request_repaint();
-            });
+        if self.miniatura_pendientes.contains(&pb) {
+            return None;
         }
+        if self.img_en_vuelo.load(Ordering::Relaxed) >= MAX_WORKERS_IMAGEN {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            return None;
+        }
+        self.miniatura_pendientes.insert(pb.clone());
+        let tx = self.miniatura_tx.clone();
+        let cx = ctx.clone();
+        let contador = self.img_en_vuelo.clone();
+        contador.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _g = Guard(contador);
+            let img = ejecutar_seguro("miniatura", || {
+                galeria::rasterizar(&pb, 96).and_then(|p| iconos::decodificar(&p))
+            })
+            .flatten();
+            let _ = tx.send((pb, img));
+            cx.request_repaint();
+        });
         None
+    }
+
+    fn escanear_fondos_async(&mut self, ctx: &egui::Context) {
+        if self.fondos_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cx = ctx.clone();
+        self.fondos_rx = Some(rx);
+        std::thread::spawn(move || {
+            if let Some(lista) = ejecutar_seguro("fondos::escanear", fondos::escanear) {
+                let _ = tx.send(lista);
+            }
+            cx.request_repaint();
+        });
+    }
+
+    fn cargar_fondo_ruta_async(
+        &mut self,
+        ctx: &egui::Context,
+        ruta: std::path::PathBuf,
+        nombre: String,
+    ) {
+        self.fondo_actual = Some((ruta.clone(), nombre));
+        let (tx, rx) = mpsc::channel();
+        let cx = ctx.clone();
+        self.fondo_img_rx = Some(rx);
+        std::thread::spawn(move || {
+            let img = ejecutar_seguro("fondos::decodificar_fondo", || {
+                fondos::decodificar_fondo(&ruta)
+            })
+            .flatten();
+            let _ = tx.send((ruta, img));
+            cx.request_repaint();
+        });
+    }
+
+    fn elegir_fondo_aleatorio(&mut self, ctx: &egui::Context) {
+        if self.fondos_lista.is_empty() {
+            self.escanear_fondos_async(ctx);
+            return;
+        }
+        let actual = self.fondo_actual.as_ref().map(|(p, _)| p.as_path());
+        if let Some((ruta, nombre)) =
+            fondos::elegir_aleatorio(&self.fondos_lista, &self.ajustes.fondo_fuente, actual)
+                .map(|f| (f.ruta.clone(), f.nombre.clone()))
+        {
+            self.fondo_ultimo_cambio = ctx.input(|i| i.time);
+            self.cargar_fondo_ruta_async(ctx, ruta, nombre);
+        }
+    }
+
+    fn pintar_fondo(&self, ui: &egui::Ui) {
+        if self.ajustes.fondo_modo == "ninguno" {
+            return;
+        }
+        let Some(tx) = &self.fondo_textura else {
+            return;
+        };
+        let rect = ui.max_rect();
+        let uv = fondos::uv_cover(
+            [rect.width(), rect.height()],
+            [tx.size()[0] as f32, tx.size()[1] as f32],
+        );
+        let p = ui.painter();
+        p.image(tx.id(), rect, uv, Color32::WHITE);
+        let opacidad = self.ajustes.fondo_opacidad.clamp(0.05, 0.85);
+        let velo = c().fondo.gamma_multiply(1.0 - opacidad);
+        p.rect_filled(rect, 0.0, velo);
+    }
+
+    fn fondo_activo(&self) -> bool {
+        self.ajustes.fondo_modo != "ninguno" && self.fondo_textura.is_some()
     }
 
     fn abrir_selector_archivo(&mut self, ctx: &egui::Context, destino: DestinoArchivo) {
@@ -698,15 +943,21 @@ impl App {
         let cx = ctx.clone();
         self.archivo_rx = Some(rx);
         std::thread::spawn(move || {
-            let elegido = match &destino {
-                DestinoArchivo::Cuenta(_) | DestinoArchivo::Galeria(_) => iconos::elegir_imagen(),
-                DestinoArchivo::Kaspersky => rfd::FileDialog::new()
-                    .set_title("Elegir exportación de Kaspersky o Bitwarden")
-                    .add_filter("Exportaciones", &["txt", "csv", "json"])
-                    .pick_file()
-                    .map(|p| p.display().to_string()),
-            };
-            let _ = tx.send((destino, elegido));
+            if let Some(res) = ejecutar_seguro("abrir_selector_archivo", || {
+                let elegido = match &destino {
+                    DestinoArchivo::Cuenta(_)
+                    | DestinoArchivo::Galeria(_)
+                    | DestinoArchivo::Fondo => iconos::elegir_imagen(),
+                    DestinoArchivo::Kaspersky => rfd::FileDialog::new()
+                        .set_title("Elegir exportación de Kaspersky o Bitwarden")
+                        .add_filter("Exportaciones", &["txt", "csv", "json"])
+                        .pick_file()
+                        .map(|p| p.display().to_string()),
+                };
+                (destino, elegido)
+            }) {
+                let _ = tx.send(res);
+            }
             cx.request_repaint();
         });
     }
@@ -722,110 +973,144 @@ impl App {
         let cx = ctx.clone();
         self.kaspersky_init_rx = Some(rx);
         std::thread::spawn(move || {
-            let vista = kaspersky::cargar_pendientes();
-            let existentes = CacheExistentes {
-                epic: llavero::guardadas(),
-                steam: steam::cuentas()
-                    .into_iter()
-                    .flat_map(|c| [c.cuenta, c.persona])
-                    .collect(),
-                mc: minecraft::cuentas().into_iter().map(|c| c.nombre).collect(),
-            };
-            let _ = tx.send((vista, existentes));
+            if let Some(res) = ejecutar_seguro("abrir_kaspersky", || {
+                let vista = kaspersky::cargar_pendientes();
+                let existentes = CacheExistentes {
+                    epic: llavero::guardadas(),
+                    steam: steam::cuentas()
+                        .into_iter()
+                        .flat_map(|c| [c.cuenta, c.persona])
+                        .collect(),
+                    mc: minecraft::cuentas().into_iter().map(|c| c.nombre).collect(),
+                };
+                (vista, existentes)
+            }) {
+                let _ = tx.send(res);
+            }
             cx.request_repaint();
         });
     }
 
     fn drenar_canales(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.tarea {
-            if let Ok(res) = rx.try_recv() {
-                if let Some(post) = res.post {
-                    match post {
-                        PostAccion::RenombrarMeta { vieja, nueva } => {
-                            if let Some(i) = self.iconos.remove(vieja.as_str()) {
-                                self.iconos.insert(nueva.clone(), i);
-                                let iconos = self.iconos.clone();
-                                std::thread::spawn(move || iconos::guardar(&iconos));
-                            }
-                            for f in self.ajustes.favoritas.iter_mut() {
-                                if f == &vieja {
-                                    *f = nueva.clone();
+            match rx.try_recv() {
+                Ok(res) => {
+                    if let Some(post) = res.post {
+                        match post {
+                            PostAccion::RenombrarMeta { vieja, nueva } => {
+                                if self.seleccion.as_deref() == Some(vieja.as_str()) {
+                                    self.seleccion = Some(nueva.clone());
                                 }
+                                if let Some(i) = self.iconos.remove(vieja.as_str()) {
+                                    self.iconos.insert(nueva.clone(), i);
+                                    self.guardar_iconos_async();
+                                }
+                                for f in self.ajustes.favoritas.iter_mut() {
+                                    if f == &vieja {
+                                        *f = nueva.clone();
+                                    }
+                                }
+                                if let Some(col) = self.ajustes.colores.remove(vieja.as_str()) {
+                                    self.ajustes.colores.insert(nueva, col);
+                                }
+                                self.guardar_ajustes_async();
                             }
-                            if let Some(col) = self.ajustes.colores.remove(vieja.as_str()) {
-                                self.ajustes.colores.insert(nueva, col);
+                            PostAccion::IconoListo { clave, ruta_png } => {
+                                self.poner_icono(&clave, &ruta_png);
                             }
-                            let aj = self.ajustes.clone();
-                            std::thread::spawn(move || ajustes::guardar(&aj));
-                        }
-                        PostAccion::IconoListo { clave, ruta_png } => {
-                            self.poner_icono(&clave, &ruta_png);
                         }
                     }
+                    self.aviso = Some(match res.resultado {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    });
+                    self.tarea = None;
+                    self.inicio = None;
+                    self.recargar_async(ctx);
                 }
-                self.aviso = Some(match res.resultado {
-                    Ok(m) => (true, m),
-                    Err(e) => (false, e),
-                });
-                self.tarea = None;
-                self.inicio = None;
-                self.recargar_async(ctx);
+                Err(TryRecvError::Disconnected) => {
+                    self.aviso = Some((false, t("La operación terminó de forma inesperada.")));
+                    self.tarea = None;
+                    self.inicio = None;
+                    self.recargar_async(ctx);
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.recarga_rx {
-            if let Ok((gen, snap)) = rx.try_recv() {
-                self.recarga_rx = None;
-                self.recargando = false;
-                if gen == self.recarga_gen {
-                    self.aplicar_snapshot(snap);
+            match rx.try_recv() {
+                Ok((gen, snap)) => {
+                    self.recarga_rx = None;
+                    self.recargando = false;
+                    if gen == self.recarga_gen {
+                        self.aplicar_snapshot(snap);
+                    }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    self.recarga_rx = None;
+                    self.recargando = false;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.sondeo_rx {
-            if let Ok(st) = rx.try_recv() {
-                self.sondeo_rx = None;
-                self.tiene_tema_sistema = st.tiene_tema_sistema;
-                if st.plataforma == self.plataforma && self.tarea.is_none() && !self.recargando {
-                    let antes = self.juego;
-                    self.juego = st.juego;
-                    self.fortnite_abierto = st.fortnite;
-                    self.otro_juego_abierto = st.otro_juego;
-                    self.launcher = st.launcher;
-                    if antes
-                        && !self.juego
-                        && self
-                            .aviso
-                            .as_ref()
-                            .is_some_and(|(_, texto)| *texto == self.aviso_juego())
+            match rx.try_recv() {
+                Ok(st) => {
+                    self.sondeo_rx = None;
+                    self.tiene_tema_sistema = st.tiene_tema_sistema;
+                    if st.plataforma == self.plataforma && self.tarea.is_none() && !self.recargando
                     {
-                        self.aviso = None;
+                        let antes = self.juego;
+                        self.juego = st.juego;
+                        self.fortnite_abierto = st.fortnite;
+                        self.otro_juego_abierto = st.otro_juego;
+                        self.launcher = st.launcher;
+                        if antes
+                            && !self.juego
+                            && self
+                                .aviso
+                                .as_ref()
+                                .is_some_and(|(_, texto)| *texto == self.aviso_juego())
+                        {
+                            self.aviso = None;
+                        }
+                    }
+                    if self.ajustes.tema == "sistema" && st.huella_tema != self.huella_tema {
+                        self.huella_tema = st.huella_tema;
+                        tema::aplicar(ctx, "sistema", &self.ajustes.acento);
                     }
                 }
-                if self.ajustes.tema == "sistema" && st.huella_tema != self.huella_tema {
-                    self.huella_tema = st.huella_tema;
-                    tema::aplicar(ctx, "sistema", &self.ajustes.acento);
+                Err(TryRecvError::Disconnected) => {
+                    self.sondeo_rx = None;
                 }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.version_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.version_rx = None;
-                match r {
-                    Ok(Some(v)) => self.version_nueva = Some(v),
-                    Ok(None) => {
-                        if matches!(self.dialogo, Dialogo::Ajustes) {
-                            self.aviso = Some((true, t("Jano está al día.")));
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.version_rx = None;
+                    match r {
+                        Ok(Some(v)) => self.version_nueva = Some(v),
+                        Ok(None) => {
+                            if matches!(self.dialogo, Dialogo::Ajustes) {
+                                self.aviso = Some((true, t("Jano está al día.")));
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if matches!(self.dialogo, Dialogo::Ajustes) {
-                            self.aviso = Some((false, e));
+                        Err(e) => {
+                            if matches!(self.dialogo, Dialogo::Ajustes) {
+                                self.aviso = Some((false, e));
+                            }
                         }
                     }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    self.version_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
@@ -843,86 +1128,170 @@ impl App {
             self.miniaturas.insert(ruta, tx);
         }
 
+        if let Some(rx) = &self.fondos_rx {
+            match rx.try_recv() {
+                Ok(lista) => {
+                    self.fondos_rx = None;
+                    self.fondos_lista = lista;
+                    if self.ajustes.fondo_modo == "aleatorio" && self.fondo_actual.is_none() {
+                        self.elegir_fondo_aleatorio(ctx);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.fondos_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.fondo_img_rx {
+            match rx.try_recv() {
+                Ok((ruta, img)) => {
+                    self.fondo_img_rx = None;
+                    if self
+                        .fondo_actual
+                        .as_ref()
+                        .is_some_and(|(p, _)| *p == ruta)
+                    {
+                        self.fondo_textura = img.map(|i| {
+                            ctx.load_texture(
+                                format!("fondo:{}", ruta.display()),
+                                i,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.fondo_img_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(rx) = &self.galeria_rx {
-            if let Ok((cands, pap)) = rx.try_recv() {
-                self.galeria = cands;
-                self.papirus = pap;
-                self.galeria_rx = None;
+            match rx.try_recv() {
+                Ok((cands, pap)) => {
+                    self.galeria = cands;
+                    self.papirus = pap;
+                    self.galeria_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.galeria_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.kaspersky_init_rx {
-            if let Ok((vista, existentes)) = rx.try_recv() {
-                self.kaspersky_init_rx = None;
-                self.kaspersky_existentes = existentes;
-                if let Dialogo::Kaspersky {
-                    vista: v,
-                    mensaje: m,
-                    ..
-                } = &mut self.dialogo
-                {
-                    *v = vista;
-                    *m = None;
+            match rx.try_recv() {
+                Ok((vista, existentes)) => {
+                    self.kaspersky_init_rx = None;
+                    self.kaspersky_existentes = existentes;
+                    if let Dialogo::Kaspersky {
+                        vista: v,
+                        mensaje: m,
+                        ..
+                    } = &mut self.dialogo
+                    {
+                        *v = vista;
+                        *m = None;
+                    }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    self.kaspersky_init_rx = None;
+                    if let Dialogo::Kaspersky { mensaje: m, .. } = &mut self.dialogo {
+                        *m = Some((false, "No se pudieron cargar las cuentas existentes.".into()));
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.kaspersky_analisis_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.kaspersky_analisis_rx = None;
-                if let Dialogo::Kaspersky {
-                    vista, mensaje, ..
-                } = &mut self.dialogo
-                {
-                    match res {
-                        Ok((encontradas, msg)) => {
-                            *vista = encontradas;
-                            *mensaje = Some((true, msg));
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.kaspersky_analisis_rx = None;
+                    if let Dialogo::Kaspersky {
+                        vista, mensaje, ..
+                    } = &mut self.dialogo
+                    {
+                        match res {
+                            Ok((encontradas, msg)) => {
+                                *vista = encontradas;
+                                *mensaje = Some((true, msg));
+                            }
+                            Err(e) => *mensaje = Some((false, e)),
                         }
-                        Err(e) => *mensaje = Some((false, e)),
                     }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    self.kaspersky_analisis_rx = None;
+                    if let Dialogo::Kaspersky { mensaje, .. } = &mut self.dialogo {
+                        *mensaje = Some((false, "Falló el análisis del archivo.".into()));
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.archivo_rx {
-            if let Ok((destino, elegido)) = rx.try_recv() {
-                self.archivo_rx = None;
-                if let Some(ruta) = elegido.filter(|s| !s.is_empty()) {
-                    match destino {
-                        DestinoArchivo::Cuenta(clave) => {
-                            self.poner_icono(&clave, &ruta);
-                        }
-                        DestinoArchivo::Galeria(clave) => {
-                            let nombre = self
-                                .cuenta(&clave)
-                                .map(|x| x.nombre.clone())
-                                .unwrap_or_default();
-                            let pb = std::path::PathBuf::from(ruta);
-                            self.en_fondo_post(ctx, move || match galeria::rasterizar(&pb, 256) {
-                                Some(png) => ResultadoTarea {
-                                    resultado: Ok(tf("Icono de «{}» cambiado.", &[&nombre])),
-                                    post: Some(PostAccion::IconoListo {
-                                        clave,
-                                        ruta_png: png.display().to_string(),
-                                    }),
-                                },
-                                None => ResultadoTarea {
-                                    resultado: Err(t("No he podido preparar esa imagen.")),
-                                    post: None,
-                                },
-                            });
-                            if matches!(self.dialogo, Dialogo::Galeria { .. }) {
-                                self.dialogo = Dialogo::Ninguno;
+            match rx.try_recv() {
+                Ok((destino, elegido)) => {
+                    self.archivo_rx = None;
+                    if let Some(ruta) = elegido.filter(|s| !s.is_empty()) {
+                        match destino {
+                            DestinoArchivo::Cuenta(clave) => {
+                                self.poner_icono(&clave, &ruta);
                             }
-                        }
-                        DestinoArchivo::Kaspersky => {
-                            if let Dialogo::Kaspersky { ruta: r, .. } = &mut self.dialogo {
-                                *r = ruta;
+                            DestinoArchivo::Galeria(clave) => {
+                                let nombre = self
+                                    .cuenta(&clave)
+                                    .map(|x| x.nombre.clone())
+                                    .unwrap_or_default();
+                                let pb = std::path::PathBuf::from(ruta);
+                                self.en_fondo_post(ctx, move || match galeria::rasterizar(&pb, 256)
+                                {
+                                    Some(png) => ResultadoTarea {
+                                        resultado: Ok(tf("Icono de «{}» cambiado.", &[&nombre])),
+                                        post: Some(PostAccion::IconoListo {
+                                            clave,
+                                            ruta_png: png.display().to_string(),
+                                        }),
+                                    },
+                                    None => ResultadoTarea {
+                                        resultado: Err(t("No he podido preparar esa imagen.")),
+                                        post: None,
+                                    },
+                                });
+                                if matches!(self.dialogo, Dialogo::Galeria { .. }) {
+                                    self.dialogo = Dialogo::Ninguno;
+                                }
+                            }
+                            DestinoArchivo::Kaspersky => {
+                                if let Dialogo::Kaspersky { ruta: r, .. } = &mut self.dialogo {
+                                    *r = ruta;
+                                }
+                            }
+                            DestinoArchivo::Fondo => {
+                                let pb = std::path::PathBuf::from(&ruta);
+                                let nombre = pb
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                self.ajustes.fondo_modo = "imagen".into();
+                                self.ajustes.fondo_ruta = ruta;
+                                self.guardar_ajustes_async();
+                                self.cargar_fondo_ruta_async(ctx, pb, nombre);
                             }
                         }
                     }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    self.archivo_rx = None;
+                    self.aviso = Some((false, "No se pudo abrir el selector de archivos.".into()));
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
     }
@@ -1081,8 +1450,7 @@ impl App {
         } else {
             self.iconos.insert(clave.to_string(), eleccion.to_string());
         }
-        let iconos = self.iconos.clone();
-        std::thread::spawn(move || iconos::guardar(&iconos));
+        self.guardar_iconos_async();
         self.texturas.clear();
         self.texturas_pendientes.clear();
     }
@@ -1105,10 +1473,16 @@ impl App {
     ) {
         let (tx, rx) = mpsc::channel();
         let cx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
+        self.hilos_cierre.retain(|h| !h.is_finished());
+        let h = std::thread::spawn(move || {
+            let res = ejecutar_seguro("tarea_fondo", f).unwrap_or_else(|| ResultadoTarea {
+                resultado: Err(t("La operación terminó de forma inesperada.")),
+                post: None,
+            });
+            let _ = tx.send(res);
             cx.request_repaint();
         });
+        self.hilos_cierre.push(h);
         self.tarea = Some(rx);
         self.aviso = Some((true, t("Cambiando de cuenta…")));
     }
@@ -1223,12 +1597,20 @@ impl App {
     fn tarjeta(&self, ui: &mut egui::Ui, x: &Cuenta, icono: Option<egui::TextureHandle>) -> egui::Response {
         let p_ = c();
         let e = self.escala();
+        let radio = self.ajustes.borde_redondeado.clamp(6.0, 24.0) * e;
         let (rect, resp) = ui.allocate_exact_size(self.tam(), Sense::click());
         let elegida = self.seleccion.as_deref() == Some(x.clave.as_str());
         let p = ui.painter();
-        let fondo = if resp.hovered() || elegida { p_.panel_hover } else { p_.panel };
+        let con_fondo = self.fondo_activo() && self.ajustes.tarjetas_translucidas;
+        let fondo = if resp.hovered() || elegida {
+            if con_fondo { p_.panel_hover.gamma_multiply(0.92) } else { p_.panel_hover }
+        } else if con_fondo {
+            p_.panel.gamma_multiply(0.82)
+        } else {
+            p_.panel
+        };
         let borde = if x.activa { Stroke::new(2.0_f32, p_.ok) } else if elegida { Stroke::new(2.0_f32, p_.acento) } else { Stroke::new(1.0_f32, p_.borde) };
-        p.rect(rect, 14.0 * e, fondo, borde);
+        p.rect(rect, radio, fondo, borde);
         let centro = egui::pos2(rect.center().x, rect.top() + 62.0 * e);
         if let Some(tx) = &icono {
             let caja = egui::Rect::from_center_size(centro, Vec2::splat(80.0 * e));
@@ -1251,23 +1633,139 @@ impl App {
     fn tarjeta_anadir(&self, ui: &mut egui::Ui) -> egui::Response {
         let p_ = c();
         let e = self.escala();
+        let radio = self.ajustes.borde_redondeado.clamp(6.0, 24.0) * e;
         let (rect, resp) = ui.allocate_exact_size(self.tam(), Sense::click());
         let p = ui.painter();
         let color = if resp.hovered() { p_.acento } else { p_.tenue };
-        p.rect(rect, 14.0 * e, if resp.hovered() { p_.panel_hover } else { p_.fondo }, Stroke::new(1.5_f32, color));
+        let con_fondo = self.fondo_activo() && self.ajustes.tarjetas_translucidas;
+        let fondo = if resp.hovered() {
+            if con_fondo { p_.panel_hover.gamma_multiply(0.9) } else { p_.panel_hover }
+        } else if con_fondo {
+            p_.fondo.gamma_multiply(0.55)
+        } else {
+            p_.fondo
+        };
+        p.rect(rect, radio, fondo, Stroke::new(1.5_f32, color));
         p.text(egui::pos2(rect.center().x, rect.top() + 62.0 * e), Align2::CENTER_CENTER, "+", FontId::proportional(54.0 * e), color);
         p.text(egui::pos2(rect.center().x, rect.top() + 122.0 * e), Align2::CENTER_CENTER, t("Añadir cuenta"), FontId::proportional((15.0 * e).max(12.0)), color);
         p.text(egui::pos2(rect.center().x, rect.top() + 148.0 * e), Align2::CENTER_CENTER, t("inicia sesión aquí"), FontId::proportional((11.5 * e).max(10.0)), p_.tenue);
         resp
     }
 
+    fn ventana_fondos(&mut self, ctx: &egui::Context, buscar: &mut String) -> bool {
+        let mut cerrar = false;
+        let mut elegido: Option<(std::path::PathBuf, String)> = None;
+        let mut recargar = false;
+        let q = buscar.trim().to_lowercase();
+        let items: Vec<(String, &'static str, std::path::PathBuf)> = self
+            .fondos_lista
+            .iter()
+            .filter(|f| q.is_empty() || f.nombre.to_lowercase().contains(&q) || f.fuente.contains(&q))
+            .take(120)
+            .map(|f| (f.nombre.clone(), f.fuente, f.ruta.clone()))
+            .collect();
+        egui::Window::new(t("Elegir fondo de juego"))
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(620.0, 420.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(buscar)
+                            .hint_text(t("Buscar juego…"))
+                            .desired_width(380.0),
+                    )
+                    .request_focus();
+                    if ui.add_enabled(self.fondos_rx.is_none(), egui::Button::new(t("Actualizar"))).clicked() {
+                        recargar = true;
+                    }
+                    if ui.button(t("Cerrar")).clicked() {
+                        cerrar = true;
+                    }
+                });
+                if self.fondos_rx.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(t("Buscando fondos en tus juegos…")).color(c().tenue));
+                    });
+                }
+                ui.add_space(6.0);
+                if items.is_empty() && self.fondos_rx.is_none() {
+                    ui.label(RichText::new(t("No se encontraron fondos de juegos en este PC.")).color(c().tenue));
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                            for (nombre, fuente, ruta) in &items {
+                                let tx = self.miniatura(ui.ctx(), ruta);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(140.0, 96.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, 10.0, c().panel_hover);
+                                }
+                                let caja = egui::Rect::from_center_size(
+                                    rect.center_top() + Vec2::new(0.0, 38.0),
+                                    Vec2::new(124.0, 68.0),
+                                );
+                                match &tx {
+                                    Some(tx) => {
+                                        let uv = fondos::uv_cover(
+                                            [caja.width(), caja.height()],
+                                            [tx.size()[0] as f32, tx.size()[1] as f32],
+                                        );
+                                        ui.painter().image(tx.id(), caja, uv, Color32::WHITE);
+                                    }
+                                    None => {
+                                        ui.painter().rect_filled(caja, 8.0, c().panel);
+                                    }
+                                }
+                                let mut etiqueta = nombre.clone();
+                                if etiqueta.chars().count() > 17 {
+                                    etiqueta = etiqueta.chars().take(16).collect::<String>() + "…";
+                                }
+                                ui.painter().text(
+                                    rect.center_bottom() - Vec2::new(0.0, 9.0),
+                                    Align2::CENTER_CENTER,
+                                    etiqueta,
+                                    FontId::proportional(11.0),
+                                    c().texto,
+                                );
+                                if resp
+                                    .on_hover_text(format!("{nombre} ({fuente})"))
+                                    .clicked()
+                                {
+                                    elegido = Some((ruta.clone(), nombre.clone()));
+                                }
+                            }
+                        });
+                    });
+            });
+        if recargar {
+            self.escanear_fondos_async(ctx);
+        }
+        if let Some((ruta, nombre)) = elegido {
+            self.ajustes.fondo_modo = "juego".into();
+            self.ajustes.fondo_ruta = ruta.display().to_string();
+            self.guardar_ajustes_async();
+            self.cargar_fondo_ruta_async(ctx, ruta, nombre);
+            cerrar = true;
+        }
+        cerrar
+    }
+
     fn ventana_ajustes(&mut self, ctx: &egui::Context) -> bool {
         // Los nombres 中文 y हिन्दी del menú necesitan sus fuentes aunque el idioma sea otro.
         if self.fuentes != (true, true) { cargar_fuentes(ctx, true, true); self.fuentes = (true, true); }
         let mut cerrar = false;
+        let mut pedir_otro_fondo = false;
+        let mut abrir_selector_fondo = false;
+        let mut abrir_imagen_fondo = false;
         let antes = self.ajustes.clone();
         egui::Window::new(t("Ajustes")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.set_min_width(360.0);
+            ui.set_min_width(420.0);
             egui::Grid::new("ajustes").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 ui.label(t("Idioma"));
                 egui::ComboBox::from_id_salt("idioma").selected_text(i18n::nombre_idioma(&self.ajustes.idioma)).show_ui(ui, |ui| {
@@ -1302,12 +1800,86 @@ impl App {
                     }
                 });
                 ui.end_row();
+                ui.label(t("Redondeo de tarjetas"));
+                ui.add(egui::Slider::new(&mut self.ajustes.borde_redondeado, 6.0..=24.0).suffix(" px"));
+                ui.end_row();
                 ui.label(t("Actualizaciones"));
                 ui.checkbox(&mut self.ajustes.actualizaciones, t("Buscar versiones nuevas al abrir"));
                 ui.end_row();
                 ui.label("MultiMC / Prism");
                 ui.add(egui::TextEdit::singleline(&mut self.ajustes.multimc_ruta).hint_text("accounts.json (opcional)"));
                 ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("Personalizar interfaz")).strong());
+            egui::Grid::new("ajustes_fondo").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label(t("Fondo de ventana"));
+                ui.horizontal_wrapped(|ui| {
+                    for (k, n) in [
+                        ("ninguno", t("Ninguno")),
+                        ("aleatorio", t("Aleatorio")),
+                        ("juego", t("Juego")),
+                        ("imagen", t("Imagen")),
+                    ] {
+                        ui.selectable_value(&mut self.ajustes.fondo_modo, k.to_string(), n);
+                    }
+                });
+                ui.end_row();
+                if self.ajustes.fondo_modo == "aleatorio" {
+                    ui.label(t("Fuente de juegos"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (k, n) in [
+                            ("todas", t("Todas")),
+                            ("steam", "Steam".into()),
+                            ("heroic", "Heroic".into()),
+                            ("lutris", "Lutris".into()),
+                        ] {
+                            ui.selectable_value(&mut self.ajustes.fondo_fuente, k.to_string(), n);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(t("Rotación automática"));
+                    egui::ComboBox::from_id_salt("fondo_rotacion")
+                        .selected_text(match self.ajustes.fondo_rotar_segundos {
+                            30 => "30 s".into(),
+                            60 => "1 min".into(),
+                            300 => "5 min".into(),
+                            _ => t("Solo al abrir"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.ajustes.fondo_rotar_segundos, 0, t("Solo al abrir"));
+                            ui.selectable_value(&mut self.ajustes.fondo_rotar_segundos, 30, "30 s");
+                            ui.selectable_value(&mut self.ajustes.fondo_rotar_segundos, 60, "1 min");
+                            ui.selectable_value(&mut self.ajustes.fondo_rotar_segundos, 300, "5 min");
+                        });
+                    ui.end_row();
+                }
+                if self.ajustes.fondo_modo != "ninguno" {
+                    ui.label(t("Intensidad del fondo"));
+                    ui.add(egui::Slider::new(&mut self.ajustes.fondo_opacidad, 0.05..=0.85).fixed_decimals(2));
+                    ui.end_row();
+                    ui.label(t("Tarjetas translúcidas"));
+                    ui.checkbox(&mut self.ajustes.tarjetas_translucidas, "");
+                    ui.end_row();
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        if self.ajustes.fondo_modo == "aleatorio" && ui.button(t("Otro fondo")).clicked() {
+                            pedir_otro_fondo = true;
+                        }
+                        if ui.button(t("Elegir juego…")).clicked() {
+                            abrir_selector_fondo = true;
+                        }
+                        if ui
+                            .add_enabled(self.archivo_rx.is_none(), egui::Button::new(t("Elegir imagen…")))
+                            .clicked()
+                        {
+                            abrir_imagen_fondo = true;
+                        }
+                    });
+                    ui.end_row();
+                }
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1322,8 +1894,7 @@ impl App {
             if ui.button(t("Cerrar")).clicked() { cerrar = true; }
         });
         if self.ajustes != antes {
-            let aj = self.ajustes.clone();
-            std::thread::spawn(move || ajustes::guardar(&aj));
+            self.guardar_ajustes_async();
             if self.ajustes.idioma != antes.idioma {
                 i18n::poner(&self.ajustes.idioma);
                 self.poner_fuentes(ctx);
@@ -1332,6 +1903,36 @@ impl App {
             if self.ajustes.tema != antes.tema || self.ajustes.acento != antes.acento {
                 tema::aplicar(ctx, &self.ajustes.tema, &self.ajustes.acento);
             }
+            if self.ajustes.fondo_modo != antes.fondo_modo {
+                match self.ajustes.fondo_modo.as_str() {
+                    "ninguno" => {
+                        self.fondo_actual = None;
+                        self.fondo_textura = None;
+                    }
+                    "aleatorio" => self.elegir_fondo_aleatorio(ctx),
+                    "juego" if self.fondos_lista.is_empty() => self.escanear_fondos_async(ctx),
+                    _ => {}
+                }
+            } else if self.ajustes.fondo_modo == "aleatorio"
+                && self.ajustes.fondo_fuente != antes.fondo_fuente
+            {
+                self.elegir_fondo_aleatorio(ctx);
+            }
+        }
+        if pedir_otro_fondo {
+            self.elegir_fondo_aleatorio(ctx);
+        }
+        if abrir_selector_fondo {
+            if self.fondos_lista.is_empty() {
+                self.escanear_fondos_async(ctx);
+            }
+            self.dialogo = Dialogo::Fondos {
+                buscar: String::new(),
+            };
+            return false;
+        }
+        if abrir_imagen_fondo {
+            self.abrir_selector_archivo(ctx, DestinoArchivo::Fondo);
         }
         cerrar
     }
@@ -1340,6 +1941,7 @@ impl App {
         let mut cerrar = false;
         let mut elegir_archivo = false;
         let mut analizar_ruta: Option<String> = None;
+        let mut guardar_pendientes: Option<Vec<kaspersky::CuentaDetectada>> = None;
         let mut entrar: Option<(Plataforma, String, String)> = None;
         let (mut ruta, mut mostrar_otras, mut vista, mut mensaje) = match std::mem::replace(&mut self.dialogo, Dialogo::Ninguno) {
             Dialogo::Kaspersky { ruta, mostrar_otras, vista, mensaje } => (ruta, mostrar_otras, vista, mensaje),
@@ -1448,10 +2050,7 @@ impl App {
                 });
                 if let Some(i) = quitar_idx {
                     vista.remove(i);
-                    let copia = vista.clone();
-                    std::thread::spawn(move || {
-                        let _ = kaspersky::guardar_pendientes(&copia);
-                    });
+                    guardar_pendientes = Some(vista.clone());
                 }
                 ui.add_space(6.0);
                 if ui.button(t("Cerrar")).clicked() {
@@ -1459,6 +2058,11 @@ impl App {
                 }
             });
 
+        if let Some(copia) = guardar_pendientes {
+            self.guardar_en_fondo("kaspersky::guardar_pendientes", move || {
+                let _ = kaspersky::guardar_pendientes(&copia);
+            });
+        }
         if elegir_archivo {
             self.abrir_selector_archivo(ctx, DestinoArchivo::Kaspersky);
         }
@@ -1468,16 +2072,19 @@ impl App {
             self.kaspersky_analisis_rx = Some(rx);
             mensaje = Some((true, "Analizando archivo…".into()));
             std::thread::spawn(move || {
-                let res = kaspersky::leer_archivo(std::path::Path::new(&r)).map(|encontradas| {
-                    let n_sop = encontradas.iter().filter(|x| x.plataforma.soportada()).count();
-                    let n_tot = encontradas.len();
-                    let _ = kaspersky::guardar_pendientes(&encontradas);
-                    (
-                        encontradas,
-                        format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el archivo al terminar."),
-                    )
-                });
-                let _ = tx.send(res);
+                if let Some(res) = ejecutar_seguro("kaspersky::leer_archivo", || {
+                    kaspersky::leer_archivo(std::path::Path::new(&r)).map(|encontradas| {
+                        let n_sop = encontradas.iter().filter(|x| x.plataforma.soportada()).count();
+                        let n_tot = encontradas.len();
+                        let _ = kaspersky::guardar_pendientes(&encontradas);
+                        (
+                            encontradas,
+                            format!("{n_tot} detectadas ({n_sop} soportadas). Contraseñas descartadas. Borra el archivo al terminar."),
+                        )
+                    })
+                }) {
+                    let _ = tx.send(res);
+                }
                 cx.request_repaint();
             });
         }
@@ -1512,10 +2119,22 @@ impl eframe::App for App {
             let cx = ctx.clone();
             self.sondeo_rx = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send(sondear_estado_vivo(plat));
+                if let Some(st) = ejecutar_seguro("sondear_estado_vivo", || sondear_estado_vivo(plat)) {
+                    let _ = tx.send(st);
+                }
                 cx.request_repaint();
             });
             ctx.request_repaint_after(std::time::Duration::from_secs(3));
+        }
+
+        // Rotación automática de fondo aleatorio de juegos.
+        if self.ajustes.fondo_modo == "aleatorio"
+            && self.ajustes.fondo_rotar_segundos > 0
+            && self.fondo_img_rx.is_none()
+            && !self.fondos_lista.is_empty()
+            && ahora - self.fondo_ultimo_cambio >= self.ajustes.fondo_rotar_segundos as f64
+        {
+            self.elegir_fondo_aleatorio(ctx);
         }
 
         let ocupado = self.tarea.is_some();
@@ -1558,6 +2177,9 @@ impl eframe::App for App {
                 if let Some(pl) = elegida { self.cambiar_plataforma(ctx, pl); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("Ajustes")).clicked() { self.dialogo = Dialogo::Ajustes; }
+                    if self.ajustes.fondo_modo == "aleatorio" && !self.fondos_lista.is_empty() && ui.button(t("Otro fondo")).clicked() {
+                        self.elegir_fondo_aleatorio(ctx);
+                    }
                     if ui.button("Importar").on_hover_text("Importar cuentas desde Kaspersky (.txt) o Bitwarden (.csv / .json)").clicked() {
                         self.abrir_kaspersky(ctx);
                     }
@@ -1709,6 +2331,7 @@ impl eframe::App for App {
         let mut guardar_aqui_epic: Option<String> = None;
         let mut guardar_aqui_heroic: Option<String> = None;
         egui::CentralPanel::default().frame(egui::Frame::none().fill(p_.fondo).inner_margin(18.0)).show(ctx, |ui| {
+            self.pintar_fondo(ui);
             if self.juego {
                 let txt = match self.plataforma {
                     Plataforma::Epic | Plataforma::Heroic => t("Fortnite está abierto"),
@@ -1885,14 +2508,12 @@ impl eframe::App for App {
         }
         if let Some(k) = accion_fav {
             if let Some(i) = self.ajustes.favoritas.iter().position(|x| *x == k) { self.ajustes.favoritas.remove(i); } else { self.ajustes.favoritas.push(k); }
-            let aj = self.ajustes.clone();
-            std::thread::spawn(move || ajustes::guardar(&aj));
+            self.guardar_ajustes_async();
             self.recargar_async(ctx);
         }
         if let Some((k, h)) = accion_color {
             if h.is_empty() { self.ajustes.colores.remove(&k); } else { self.ajustes.colores.insert(k, h); }
-            let aj = self.ajustes.clone();
-            std::thread::spawn(move || ajustes::guardar(&aj));
+            self.guardar_ajustes_async();
         }
         if let Some(n) = doble { self.seleccion = Some(n.clone()); self.entrar(ctx, n); }
         if anadir && !ocupado {
@@ -1930,11 +2551,17 @@ impl eframe::App for App {
             if let Dialogo::Galeria { buscar, .. } = &mut self.dialogo { *buscar = b; }
             if fin { self.dialogo = Dialogo::Ninguno; }
         }
+        if let Dialogo::Fondos { buscar } = &self.dialogo {
+            let mut b = buscar.clone();
+            let fin = self.ventana_fondos(ctx, &mut b);
+            if let Dialogo::Fondos { buscar } = &mut self.dialogo { *buscar = b; }
+            if fin { self.dialogo = Dialogo::Ninguno; }
+        }
         if matches!(self.dialogo, Dialogo::Ajustes) && self.ventana_ajustes(ctx) { self.dialogo = Dialogo::Ninguno; }
         if matches!(self.dialogo, Dialogo::Kaspersky { .. }) && self.ventana_kaspersky(ctx) { self.dialogo = Dialogo::Ninguno; }
         let plataforma = self.plataforma;
         match &mut self.dialogo {
-            Dialogo::Ninguno | Dialogo::Galeria { .. } | Dialogo::Ajustes | Dialogo::Kaspersky { .. } => {}
+            Dialogo::Ninguno | Dialogo::Galeria { .. } | Dialogo::Fondos { .. } | Dialogo::Ajustes | Dialogo::Kaspersky { .. } => {}
             Dialogo::CambiarCerrandoFortnite { clave, nombre, abrir_heroic } => {
                 let es_heroic = clave.starts_with("heroic:");
                 let abrir_despues = *abrir_heroic;
@@ -2105,9 +2732,11 @@ impl eframe::App for App {
             Dialogo::Renombrar { clave, nuevo } => {
                 let mut renombrar_a: Option<(String, String)> = None;
                 egui::Window::new(t("Renombrar cuenta")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(nuevo));
+                    ui.add(egui::TextEdit::singleline(nuevo)).request_focus();
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!ocupado, egui::Button::new(t("Renombrar"))).clicked() {
+                        let valido = !nuevo.trim().is_empty();
+                        let intro = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.add_enabled(!ocupado && valido, egui::Button::new(t("Renombrar"))).clicked() || (intro && !ocupado && valido) {
                             renombrar_a = Some((clave.clone(), nuevo.clone()));
                             cerrar = true;
                         }
@@ -2183,6 +2812,9 @@ impl eframe::App for App {
                     });
                 });
                 if confirmar {
+                    if self.seleccion.as_deref() == Some(clave.as_str()) {
+                        self.seleccion = None;
+                    }
                     if let Some(id) = clave.strip_prefix("mc:") {
                         let id = id.to_string();
                         self.en_fondo(ctx, move || minecraft::olvidar(&id).map(|_| t("Cuenta quitada del launcher.")));
@@ -2219,15 +2851,30 @@ impl eframe::App for App {
             || !self.miniatura_pendientes.is_empty()
             || self.kaspersky_init_rx.is_some()
             || self.kaspersky_analisis_rx.is_some()
+            || self.fondos_rx.is_some()
+            || self.fondo_img_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else if self.ajustes.fondo_modo == "aleatorio" && self.ajustes.fondo_rotar_segundos > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finalizar_limpio();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.finalizar_limpio();
     }
 }
 
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     win::attach_parent_console_if_cli();
+    instalar_panic_hook();
     actualizar::limpiar_anterior();
     i18n::poner(&ajustes::cargar().idioma);
     if let Some(code) = cli::run_if_args() {

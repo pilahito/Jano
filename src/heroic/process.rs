@@ -2,7 +2,9 @@
 use super::paths::HeroicKind;
 #[cfg(any(target_os = "linux", test))]
 use super::paths::FLATPAK_APP_ID;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::process::Stdio;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeroicProcRole {
@@ -319,16 +321,34 @@ mod linux {
 
     fn signal_pids(pids: &[i32], sig: i32) -> io::Result<usize> {
         let mut count = 0usize;
+        let mut first_err: Option<io::Error> = None;
         for &pid in pids {
             let proc_dir = Path::new("/proc").join(pid.to_string());
             let fd = match open_pidfd(pid) {
                 Ok(fd) => fd,
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
             };
             if read_heroic_role(&proc_dir).is_some() {
-                send_signal(&fd, sig)?;
-                count += 1;
+                match send_signal(&fd, sig) {
+                    Ok(()) => count += 1,
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            if let Some(e) = first_err {
+                return Err(e);
             }
         }
         Ok(count)
@@ -336,10 +356,15 @@ mod linux {
 
     fn wait_exit(timeout: Duration, interval: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        while !heroic_procs().is_empty() && Instant::now() < deadline {
+        loop {
+            if heroic_procs().is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(interval);
         }
-        heroic_procs().is_empty()
     }
 
     pub fn close_heroic(allow_force: bool) -> Result<bool, String> {
@@ -487,30 +512,11 @@ pub fn launch_heroic(kind: HeroicKind, app_name: Option<&str>) -> Result<(), Str
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::process::CommandExt;
         let (prog, args) = launch_args(kind, app_name)?;
         let mut cmd = Command::new(&prog);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: `libc::setsid()` es async-signal-safe (POSIX) y solo crea una nueva sesión
-        // en el proceso hijo antes de `exec`.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| "No se pudo iniciar Heroic Games Launcher.".to_string())?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        cmd.args(&args);
+        crate::procesos::lanzar_desacoplado_linux(&mut cmd)
+            .map_err(|_| "No se pudo iniciar Heroic Games Launcher.".to_string())
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {

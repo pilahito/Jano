@@ -305,24 +305,41 @@ impl HeroicManager {
     }
 
     /// Espera a que aparezca un `user.json` válido tras iniciar sesión en Heroic y lo guarda en el llavero.
-    /// Si el usuario cancela o expira el tiempo, restaura el backup temporal.
+    /// Si el usuario cancela, expira el tiempo o algo falla antes de guardar, restaura el backup temporal.
     pub fn wait_and_save_new_account(
         &self,
         name: &str,
         backup: Option<&Path>,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
+        struct RestoreGuard<'a> {
+            user_json: &'a Path,
+            backup: Option<&'a Path>,
+            armed: bool,
+        }
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Some(bak) = self.backup {
+                        let _ = session::restore_add_account_backup(self.user_json, bak);
+                    }
+                }
+            }
+        }
+
         let paths = self
             .paths
             .as_ref()
             .ok_or_else(|| t("Heroic Games Launcher no está instalado en este PC"))?;
+        let mut guard = RestoreGuard {
+            user_json: &paths.user_json,
+            backup,
+            armed: backup.is_some(),
+        };
         let name = name.trim();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15 * 60) {
             if cancel.load(Ordering::Relaxed) {
-                if let Some(bak) = backup {
-                    let _ = session::restore_add_account_backup(&paths.user_json, bak);
-                }
                 return Err(t(
                     "Inicio de sesión cancelado. Se restauró la cuenta previa.",
                 ));
@@ -352,16 +369,18 @@ impl HeroicManager {
                             Ok(tf("Sesión iniciada y guardada como «{}».", &[name]))
                         }
                     };
+                    guard.armed = false;
                     if let Some(bak) = backup {
                         session::remove_add_account_backup(bak);
                     }
                     return result;
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        if let Some(bak) = backup {
-            let _ = session::restore_add_account_backup(&paths.user_json, bak);
+            if crate::procesos::dormir_cancelable(Duration::from_secs(2), cancel) {
+                return Err(t(
+                    "Inicio de sesión cancelado. Se restauró la cuenta previa.",
+                ));
+            }
         }
         Err(t(
             "Pasaron 15 minutos sin iniciar sesión. Vuelve a intentarlo.",

@@ -2,6 +2,26 @@
 
 Todos los cambios notables de Jano se documentan en este archivo.
 
+## [1.4.2]
+
+### Añadido
+- **Personalización de interfaz y fondos de juegos** (`src/fondos.rs`, `src/ajustes.rs`, `src/main.rs`):
+  - Modo de fondo de ventana: **Ninguno**, **Aleatorio** (entre los juegos detectados en tu PC), **Juego concreto** (selector visual con búsqueda por nombre) o **Imagen propia…**.
+  - Detección local de fondos y portadas de **Steam** (`library_hero.jpg` / `header.jpg` con resolución del nombre real desde `appmanifest_*.acf`), **Heroic** (`images-cache` detectando JPEG/PNG/WebP por firma mágica aunque no tengan extensión) y **Lutris** (`banners` / `coverart`).
+  - **Rotación automática** configurable (`Solo al abrir`, `30 s`, `1 min`, `5 min`) y botón rápido **Otro fondo** en la cabecera cuando está en modo aleatorio.
+  - Controles de **Intensidad del fondo**, **Tarjetas translúcidas** y **Redondeo de tarjetas** (`6–24 px`), con encuadre *cover* que evita deformaciones.
+  - Registro de diagnóstico en `~/.config/jano/ultimo-error.log` mediante `panic::set_hook` (sin tokens ni secretos).
+- Traducciones completas de las nuevas opciones en `es`, `en`, `zh` y `hi`.
+
+### Corregido
+- **Cierre y cancelación seguros de Jano** (`src/main.rs`): implementación de `eframe::App::on_exit` y `Drop` para cancelar flujos de inicio de sesión pendientes y esperar brevemente a que terminen guardados (`ajustes.json`, `iconos.json`, `alias.json`) y la restauración del respaldo temporal de Heroic (`user.json.add-bak`).
+- **Adiós colapsos / spinners infinitos**: todos los canales `mpsc` manejan ahora `TryRecvError::Disconnected`, las tareas en segundo plano se protegen con `catch_unwind`, y la carga de texturas/miniaturas limita la concurrencia a 4 hilos simultáneos.
+- **Detección real de Fortnite lanzado por Proton (`eglv2`)** (`src/procesos.rs`): reconoce procesos `python3` ejecutando `proton` con `FortniteBootstrapper.exe` / `-epicapp=` sin confundir `CrashReportClient.exe`.
+- **Cierre de procesos más fiable**: `poll()` reintenta ante `EINTR`, `cerrar()` manda `SIGTERM` a todos los PIDs en paralelo antes de escalar a `SIGKILL`, `pedir_cierre_tipo()` y `heroic::process::signal_pids()` toleran `ESRCH`/errores por PID individual, Steam Flatpak usa `flatpak run ... -shutdown` sin procesos zombis, y las esperas de login responden en ~150 ms al cancelar.
+- **Llavero D-Bus (`oo7`) y persistencia atómica**: operaciones D-Bus serializadas con reintento ante fallos transitorios, `iconos::guardar()` ahora es atómico, escrituras de `ajustes.json`/`alias.json`/`iconos.json` serializadas con `Mutex`, y directorios temporales únicos RAII al extraer iconos con `7z`.
+- **Decodificación de imágenes sin extensión**: `iconos::decodificar()` y `galeria::escanear()` reconocen imágenes de `heroic/images-cache` por su firma mágica.
+- **Diálogo Renombrar**: validación de nombre vacío, tecla `Enter` y actualización automática de la tarjeta seleccionada.
+
 ## [1.4.1]
 
 ### Añadido

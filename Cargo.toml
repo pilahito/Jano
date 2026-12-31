@@ -1,6 +1,6 @@
 [package]
 name = "jano"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "Cambia de cuenta local de Epic Games, Heroic, Steam y Minecraft en Linux y Windows"
 license = "MIT"

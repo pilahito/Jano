@@ -273,6 +273,27 @@ const TABLA: &[[&str; 4]] = &[
     ["Tus cuentas de Epic guardadas", "Your saved Epic accounts", "你已保存的 Epic 账号", "आपके सहेजे गए Epic खाते"],
     ["Entrar en Heroic", "Sign in to Heroic", "在 Heroic 中登录", "Heroic में साइन इन करें"],
     ["Heroic y Epic Games usan tokens distintos: inicia sesión una vez en Heroic con la cuenta que elijas y Jano la guardará sola.", "Heroic and Epic Games use separate tokens: sign in once inside Heroic and Jano will save it automatically.", "Heroic 和 Epic Games 使用不同的令牌：在 Heroic 中登录一次，Jano 会自动保存。", "Heroic और Epic Games अलग-अलग टोकन उपयोग करते हैं: Heroic में एक बार साइन इन करें और Jano इसे अपने-आप सहेज लेगा।"],
+    // Personalización de interfaz y fondos de juegos
+    ["Personalizar interfaz", "Customize interface", "自定义界面", "इंटरफ़ेस कस्टमाइज़ करें"],
+    ["Fondo de ventana", "Window background", "窗口背景", "विंडो पृष्ठभूमि"],
+    ["Ninguno", "None", "无", "कोई नहीं"],
+    ["Aleatorio", "Random", "随机", "रैंडम"],
+    ["Juego", "Game", "游戏", "गेम"],
+    ["Imagen", "Image", "图片", "छवि"],
+    ["Otro fondo", "Next background", "换一张背景", "अगली पृष्ठभूमि"],
+    ["Fuente de juegos", "Game source", "游戏来源", "गेम स्रोत"],
+    ["Todas", "All", "全部", "सभी"],
+    ["Rotación automática", "Auto-rotate", "自动轮换", "अपने-आप बदलें"],
+    ["Solo al abrir", "On startup only", "仅启动时", "केवल शुरू होने पर"],
+    ["Intensidad del fondo", "Background opacity", "背景不透明度", "पृष्ठभूमि की पारदर्शिता"],
+    ["Tarjetas translúcidas", "Translucent cards", "半透明卡片", "पारदर्शी कार्ड"],
+    ["Redondeo de tarjetas", "Card corner radius", "卡片圆角", "कार्ड कोने की गोलाई"],
+    ["Elegir fondo de juego", "Choose game background", "选择游戏背景", "गेम पृष्ठभूमि चुनें"],
+    ["Buscando fondos en tus juegos…", "Scanning your games for backgrounds…", "正在扫描你的游戏背景…", "आपके गेम की पृष्ठभूमि खोज रहे हैं…"],
+    ["No se encontraron fondos de juegos en este PC.", "No game backgrounds were found on this PC.", "此电脑未找到游戏背景。", "इस पीसी पर कोई गेम पृष्ठभूमि नहीं मिली।"],
+    ["Buscar juego…", "Search game…", "搜索游戏…", "गेम खोजें…"],
+    ["Elegir juego…", "Choose game…", "选择游戏…", "गेम चुनें…"],
+    ["La operación terminó de forma inesperada.", "The operation ended unexpectedly.", "操作意外结束。", "ऑपरेशन अप्रत्याशित रूप से समाप्त हुआ।"],
 ];
 
 #[cfg(test)]

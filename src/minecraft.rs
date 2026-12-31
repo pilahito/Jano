@@ -5,7 +5,9 @@
 use crate::i18n::{t, tf};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(target_os = "linux"))]
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,8 +217,10 @@ pub fn abrir() {
                 .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
                 .spawn();
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = Command::new("setsid").args(["-f"]).arg(c).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        #[cfg(target_os = "linux")]
+        let _ = crate::procesos::lanzar_desacoplado_linux(&mut Command::new(c));
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = Command::new("setsid").args(["-f"]).arg(c).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
 }
 
@@ -249,7 +253,9 @@ pub fn esperar_nueva(antes: &[String], cancelar: &std::sync::atomic::AtomicBool)
     while inicio.elapsed() < Duration::from_secs(15 * 60) {
         if cancelar.load(std::sync::atomic::Ordering::Relaxed) { return Err(t("Inicio de sesión cancelado.")); }
         if let Some(c) = cuentas().into_iter().find(|c| !antes.contains(&c.id) && !c.nombre.is_empty()) { return Ok(c); }
-        std::thread::sleep(Duration::from_secs(2));
+        if crate::procesos::dormir_cancelable(Duration::from_secs(2), cancelar) {
+            return Err(t("Inicio de sesión cancelado."));
+        }
     }
     Err(t("Pasaron 15 minutos sin iniciar sesión. Vuelve a intentarlo."))
 }

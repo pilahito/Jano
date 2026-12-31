@@ -77,6 +77,21 @@ mod dbus {
     use oo7::dbus::{Collection, Error, Service, ServiceError};
     use oo7::Secret;
     use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Serializa operaciones D-Bus de `oo7` para evitar ráfagas de conexiones simultáneas
+    /// contra `gnome-keyring-daemon` / `KWallet` desde varios hilos de fondo.
+    fn candado_dbus() -> std::sync::MutexGuard<'static, ()> {
+        static CANDADO: OnceLock<Mutex<()>> = OnceLock::new();
+        CANDADO
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn es_error_transitorio(e: &Error) -> bool {
+        matches!(e, Error::ZBus(_))
+    }
 
     fn mapear_error(e: Error) -> String {
         match e {
@@ -91,29 +106,44 @@ mod dbus {
         }
     }
 
-    async fn abrir_coleccion() -> Result<Collection, String> {
-        let servicio = Service::new().await.map_err(mapear_error)?;
-        let coleccion = servicio.default_collection().await.map_err(mapear_error)?;
-        if coleccion.is_locked().await.map_err(mapear_error)? {
-            coleccion.unlock(None).await.map_err(mapear_error)?;
+    async fn abrir_coleccion() -> Result<Collection, Error> {
+        let servicio = Service::new().await?;
+        let coleccion = servicio.default_collection().await?;
+        if coleccion.is_locked().await? {
+            coleccion.unlock(None).await?;
         }
         Ok(coleccion)
     }
 
+    fn con_reintento<T>(
+        mut f: impl FnMut() -> Result<T, Error>,
+    ) -> Result<T, String> {
+        let _g = candado_dbus();
+        match f() {
+            Ok(v) => Ok(v),
+            Err(e) if es_error_transitorio(&e) => f().map_err(mapear_error),
+            Err(e) => Err(mapear_error(e)),
+        }
+    }
+
     pub fn leer(atributos: &[(&str, &str)]) -> Result<Option<String>, String> {
-        futures_lite::future::block_on(async {
-            let col = abrir_coleccion().await?;
-            let items = col.search_items(&atributos).await.map_err(mapear_error)?;
-            let Some(item) = items.into_iter().next() else {
-                return Ok(None);
-            };
-            if item.is_locked().await.map_err(mapear_error)? {
-                item.unlock(None).await.map_err(mapear_error)?;
-            }
-            let secreto = item.secret().await.map_err(mapear_error)?;
-            let texto = String::from_utf8(secreto.as_bytes().to_vec())
-                .map_err(|_| "La sesión guardada en el llavero no es UTF-8 válido.".to_string())?;
-            Ok((!texto.is_empty()).then_some(texto))
+        con_reintento(|| {
+            futures_lite::future::block_on(async {
+                let col = abrir_coleccion().await?;
+                let items = col.search_items(&atributos).await?;
+                for item in items {
+                    if item.is_locked().await? {
+                        item.unlock(None).await?;
+                    }
+                    let secreto = item.secret().await?;
+                    if let Ok(texto) = String::from_utf8(secreto.as_bytes().to_vec()) {
+                        if !texto.is_empty() {
+                            return Ok(Some(texto));
+                        }
+                    }
+                }
+                Ok(None)
+            })
         })
     }
 
@@ -123,38 +153,46 @@ mod dbus {
         secreto: &str,
     ) -> Result<(), String> {
         let attrs = atributos_con_esquema(atributos);
-        futures_lite::future::block_on(async {
-            let col = abrir_coleccion().await?;
-            col.create_item(etiqueta, &attrs, Secret::text(secreto), true, None)
-                .await
-                .map_err(mapear_error)?;
-            Ok(())
+        con_reintento(|| {
+            futures_lite::future::block_on(async {
+                let col = abrir_coleccion().await?;
+                col.create_item(etiqueta, &attrs, Secret::text(secreto), true, None)
+                    .await?;
+                Ok(())
+            })
         })
     }
 
     pub fn borrar(atributos: &[(&str, &str)]) -> Result<(), String> {
-        futures_lite::future::block_on(async {
-            let col = abrir_coleccion().await?;
-            let items = col.search_items(&atributos).await.map_err(mapear_error)?;
-            for item in items {
-                item.delete(None).await.map_err(mapear_error)?;
-            }
-            Ok(())
+        con_reintento(|| {
+            futures_lite::future::block_on(async {
+                let col = abrir_coleccion().await?;
+                let items = col.search_items(&atributos).await?;
+                for item in items {
+                    match item.delete(None).await {
+                        Ok(()) | Err(Error::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
         })
     }
 
     pub fn guardadas_en(servicio: &str) -> Result<Vec<String>, String> {
         let attrs = [("service", servicio)];
-        futures_lite::future::block_on(async {
-            let col = abrir_coleccion().await?;
-            let items = col.search_items(&attrs).await.map_err(mapear_error)?;
-            let mut mapas: Vec<HashMap<String, String>> = Vec::with_capacity(items.len());
-            for item in items {
-                if let Ok(m) = item.attributes().await {
-                    mapas.push(m);
+        con_reintento(|| {
+            futures_lite::future::block_on(async {
+                let col = abrir_coleccion().await?;
+                let items = col.search_items(&attrs).await?;
+                let mut mapas: Vec<HashMap<String, String>> = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Ok(m) = item.attributes().await {
+                        mapas.push(m);
+                    }
                 }
-            }
-            Ok(usernames_de_atributos(&mapas))
+                Ok(usernames_de_atributos(&mapas))
+            })
         })
     }
 }

@@ -22,6 +22,20 @@ pub struct Ajustes {
     pub colores: HashMap<String, String>,
     /// Ruta opcional a `accounts.json` de MultiMC/Prism (vacío = autodetección XDG).
     pub multimc_ruta: String,
+    /// Fondo de la ventana: "ninguno", "aleatorio", "juego" o "imagen".
+    pub fondo_modo: String,
+    /// Ruta del fondo cuando `fondo_modo` es "juego" o "imagen".
+    pub fondo_ruta: String,
+    /// Intensidad de la imagen de fondo (0.05..=0.85).
+    pub fondo_opacidad: f32,
+    /// Segundos entre rotaciones automáticas en modo aleatorio (0 = solo al abrir / botón).
+    pub fondo_rotar_segundos: u32,
+    /// Fuente para fondos aleatorios: "todas", "steam", "heroic" o "lutris".
+    pub fondo_fuente: String,
+    /// Si las tarjetas y paneles dejan traslucir el fondo del juego.
+    pub tarjetas_translucidas: bool,
+    /// Radio de las esquinas de las tarjetas (6.0..=24.0).
+    pub borde_redondeado: f32,
 }
 
 impl Default for Ajustes {
@@ -29,6 +43,9 @@ impl Default for Ajustes {
         Self {
             idioma: "auto".into(), tema: "sistema".into(), actualizaciones: true, plataforma: "epic".into(),
             acento: String::new(), tamano: "normal".into(), favoritas: Vec::new(), colores: HashMap::new(), multimc_ruta: String::new(),
+            fondo_modo: "ninguno".into(), fondo_ruta: String::new(), fondo_opacidad: 0.28,
+            fondo_rotar_segundos: 0, fondo_fuente: "todas".into(),
+            tarjetas_translucidas: true, borde_redondeado: 14.0,
         }
     }
 }
@@ -162,6 +179,28 @@ pub fn desde_json(v: &serde_json::Value) -> Ajustes {
         favoritas: v.get("favoritas").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default(),
         colores: v.get("colores").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default(),
         multimc_ruta: s("multimc_ruta", ""),
+        fondo_modo: s("fondo_modo", &d.fondo_modo),
+        fondo_ruta: s("fondo_ruta", ""),
+        fondo_opacidad: v
+            .get("fondo_opacidad")
+            .and_then(|x| x.as_f64())
+            .map(|x| (x as f32).clamp(0.05, 0.85))
+            .unwrap_or(d.fondo_opacidad),
+        fondo_rotar_segundos: v
+            .get("fondo_rotar_segundos")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32)
+            .unwrap_or(d.fondo_rotar_segundos),
+        fondo_fuente: s("fondo_fuente", &d.fondo_fuente),
+        tarjetas_translucidas: v
+            .get("tarjetas_translucidas")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(d.tarjetas_translucidas),
+        borde_redondeado: v
+            .get("borde_redondeado")
+            .and_then(|x| x.as_f64())
+            .map(|x| (x as f32).clamp(6.0, 24.0))
+            .unwrap_or(d.borde_redondeado),
     }
 }
 
@@ -169,6 +208,9 @@ pub fn a_json(a: &Ajustes) -> serde_json::Value {
     serde_json::json!({
         "idioma": a.idioma, "tema": a.tema, "actualizaciones": a.actualizaciones, "plataforma": a.plataforma,
         "acento": a.acento, "tamano": a.tamano, "favoritas": a.favoritas, "colores": a.colores, "multimc_ruta": a.multimc_ruta,
+        "fondo_modo": a.fondo_modo, "fondo_ruta": a.fondo_ruta, "fondo_opacidad": a.fondo_opacidad,
+        "fondo_rotar_segundos": a.fondo_rotar_segundos, "fondo_fuente": a.fondo_fuente,
+        "tarjetas_translucidas": a.tarjetas_translucidas, "borde_redondeado": a.borde_redondeado,
     })
 }
 
@@ -179,7 +221,16 @@ pub fn cargar() -> Ajustes {
         .unwrap_or_default()
 }
 
+fn candado_escritura() -> std::sync::MutexGuard<'static, ()> {
+    static CANDADO: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    CANDADO
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn guardar(a: &Ajustes) {
+    let _g = candado_escritura();
     if let Ok(t) = serde_json::to_vec_pretty(&a_json(a)) { let _ = escribir_atomico(&carpeta().join("ajustes.json"), &t); }
 }
 
@@ -189,6 +240,7 @@ pub fn alias() -> HashMap<String, String> {
 }
 
 pub fn poner_alias(clave: &str, nombre: &str) {
+    let _g = candado_escritura();
     let mut m = alias();
     if nombre.trim().is_empty() { m.remove(clave); } else { m.insert(clave.to_string(), nombre.trim().to_string()); }
     if let Ok(t) = serde_json::to_vec_pretty(&m) { let _ = escribir_atomico(&carpeta().join("alias.json"), &t); }

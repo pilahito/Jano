@@ -1,16 +1,17 @@
-## Novedades de Jano 1.3.0
+## Novedades de Jano 1.4.2
 
-- **Soporte para Bitwarden (`.csv` y `.json` sin cifrar)** en el importador asistido, junto a Kaspersky Password Manager (`.txt`).
-  - Lector CSV RFC 4180 con soporte de comillas y notas multilínea.
-  - Descarta siempre contraseñas, TOTP, notas y campos extra en memoria; solo guarda `(plataforma, nombre, usuario)` pendientes de entrar en cada launcher oficial.
-  - Rechaza JSON cifrados con un mensaje claro y sigue rechazando enlaces simbólicos y archivos mayores de 10 MiB.
-  - Botón superior renombrado a **Importar** y selector compatible con `.txt`, `.csv` y `.json`.
-- **Soporte para Windows** (`jano-windows-x86_64.exe` + `.sha256` en GitHub Releases):
-  - Rutas nativas (`%APPDATA%\jano`, `%ProgramFiles(x86)%\Steam`, `%APPDATA%\PrismLauncher\accounts.json` / `MultiMC`).
-  - Detección y cierre de procesos mediante `tasklist` / `taskkill` sin ventanas de consola (`CREATE_NO_WINDOW`).
-  - Steam lee y actualiza `AutoLoginUser` en `HKCU\Software\Valve\Steam` mediante `reg.exe`.
-  - Selectores de archivo nativos de Windows (`OpenFileDialog`) y apertura segura de URLs HTTPS con `rundll32.exe`.
-  - Actualizador automático adaptado a Windows (reemplazo seguro del ejecutable en ejecución).
-  - Nota: el cambio de sesión de **Epic Games** en Windows aún no está implementado (devuelve un aviso claro); Steam, Minecraft y el importador asistido sí funcionan.
-- **CI y Releases multiplataforma** en GitHub Actions para Linux (`ubuntu-24.04`) y Windows (`windows-latest`).
-- **README actualizado** con captura real de la aplicación y descripción clara de qué hace; el historial de novedades vive ahora en las Releases.
+### Personalización de interfaz y fondos de juegos
+- **Fondos de ventana**: elige **Ninguno**, **Aleatorio** (entre tus juegos detectados en este PC), **Juego concreto** (selector visual con búsqueda por nombre) o **Imagen propia…**.
+- **Detección local sin internet**: encuentra fondos y portadas en **Steam** (`library_hero.jpg` / `header.jpg` con nombres reales desde `appmanifest_*.acf`), **Heroic** (`images-cache` detectando JPEG/PNG/WebP por firma mágica aunque no tengan extensión) y **Lutris** (`banners` / `coverart`).
+- **Rotación automática** (`Solo al abrir`, `30 s`, `1 min`, `5 min`) y botón rápido **Otro fondo** en la cabecera.
+- **Estilo a tu gusto**: intensidad del fondo, **tarjetas translúcidas** y **redondeo de tarjetas** (`6–24 px`), con encuadre *cover* que nunca deforma la imagen.
+- **Galería de iconos mejorada**: ahora también detecta y decodifica las imágenes sin extensión de `heroic/images-cache`.
+- Traducciones completas en `es`, `en`, `zh` y `hi`.
+
+### Estabilidad y cierre seguro
+- **Cierre limpio de Jano** (`on_exit` y `Drop`): cancela esperas de inicio de sesión pendientes y espera brevemente a que terminen los guardados (`ajustes.json`, `iconos.json`, `alias.json`) y la restauración del respaldo temporal de Heroic (`user.json.add-bak`).
+- **Sin spinners infinitos ni colapsos silenciosos**: todos los canales `mpsc` gestionan `Disconnected`, los hilos de fondo capturan pánicos con `catch_unwind` y dejan registro sin secretos en `~/.config/jano/ultimo-error.log`, y las miniaturas/texturas limitan la concurrencia a 4 hilos.
+- **Detección real de Fortnite vía Proton (`eglv2`)**: reconoce `python3 ... proton ... FortniteBootstrapper.exe` / `-epicapp=` sin confundir `CrashReportClient.exe`.
+- **Cierre de launchers y juegos más fiable**: `poll()` reintenta ante `EINTR`, `cerrar()` señala todos los PIDs en paralelo antes de escalar a `SIGKILL`, tolerancia a `ESRCH`, soporte `flatpak run ... -shutdown` en Steam sin procesos zombis, y cancelación de login en ~150 ms.
+- **Llavero D-Bus (`oo7`) y archivos más seguros**: operaciones D-Bus serializadas con reintento ante errores transitorios, escritura atómica y serializada en `iconos.json` / `ajustes.json` / `alias.json`, y temporales únicos RAII al extraer iconos con `7z`.
+- **Diálogo Renombrar**: validación de nombre vacío, soporte de `Enter` y actualización de la tarjeta seleccionada.
