@@ -203,23 +203,7 @@ impl HeroicManager {
                     "Cierra Fortnite (o el juego de Epic) antes de cambiar de cuenta.",
                 ));
             }
-            let msg = || {
-                t("Fortnite no respondió al cierre. Usa «Forzar cierre de Fortnite» y vuelve a intentarlo.")
-            };
-            if procesos::pedir_cierre_ventanas(Objetivo::Fortnite)
-                .ok()
-                .filter(|n| *n > 0)
-                .is_none()
-            {
-                return Err(msg());
-            }
-            let deadline = Instant::now() + Duration::from_secs(12);
-            while procesos::abierto(Objetivo::Fortnite) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            if procesos::abierto(Objetivo::Fortnite) {
-                return Err(msg());
-            }
+            crate::cuentas::cerrar_fortnite_confirmado()?;
         }
         if self.is_game_running() {
             return Err(t(

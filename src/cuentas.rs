@@ -484,6 +484,21 @@ pub fn cambiar(nombre: &str) -> Result<String, String> {
     cambiar_con_cierre(nombre, false)
 }
 
+/// Cierra Fortnite cuando la persona ya lo ha confirmado: primero pide el cierre a su ventana y,
+/// si no tiene (se quedó colgado) o no responde, termina el proceso.
+pub(crate) fn cerrar_fortnite_confirmado() -> Result<(), String> {
+    use crate::procesos::{self, Objetivo};
+    let avisadas = procesos::pedir_cierre_ventanas(Objetivo::Fortnite).unwrap_or(0);
+    let hasta = Instant::now() + Duration::from_secs(12);
+    while avisadas > 0 && procesos::abierto(Objetivo::Fortnite) && Instant::now() < hasta {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if procesos::abierto(Objetivo::Fortnite) {
+        procesos::cerrar(Objetivo::Fortnite)?;
+    }
+    Ok(())
+}
+
 pub fn cambiar_con_cierre(nombre: &str, cerrar_fortnite: bool) -> Result<String, String> {
     use crate::procesos::{self, Objetivo};
     let destino = sesion_de(nombre).ok_or(tf("No existe la cuenta «{}».", &[nombre]))?;
@@ -498,23 +513,7 @@ pub fn cambiar_con_cierre(nombre: &str, cerrar_fortnite: bool) -> Result<String,
                 "Cierra Fortnite (o el juego de Epic) antes de cambiar de cuenta.",
             ));
         }
-        let aviso = || {
-            t("Fortnite no respondió al cierre. Usa «Forzar cierre de Fortnite» y vuelve a intentarlo.")
-        };
-        if procesos::pedir_cierre_ventanas(Objetivo::Fortnite)
-            .ok()
-            .filter(|n| *n > 0)
-            .is_none()
-        {
-            return Err(aviso());
-        }
-        let hasta = Instant::now() + Duration::from_secs(12);
-        while procesos::abierto(Objetivo::Fortnite) && Instant::now() < hasta {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        if procesos::abierto(Objetivo::Fortnite) {
-            return Err(aviso());
-        }
+        cerrar_fortnite_confirmado()?;
     }
     if juego_abierto() {
         return Err(t(

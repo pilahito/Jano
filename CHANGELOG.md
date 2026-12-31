@@ -2,6 +2,11 @@
 
 Todos los cambios notables de Jano se documentan en este archivo.
 
+## [Sin publicar]
+
+### Corregido
+- **Cambiar de cuenta con Fortnite colgado:** al confirmar «Cerrar y cambiar», si el juego no tiene ventana o no responde en 12 segundos, Jano termina el proceso en vez de rendirse (Epic y Heroic).
+
 ## [1.4.2]
 
 ### Añadido
